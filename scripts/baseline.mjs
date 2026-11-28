@@ -37,7 +37,7 @@ function snapshot(project, path, remaining) {
   for (const dir of parts.slice(0, -1)) {
     parent = join(parent, dir);
     const stat = statPath(parent);
-    if (!stat || (stat.isFile() && !stat.isSymbolicLink())) return { kind: 'missing' };
+    if (!stat || stat.isFile() || stat.isSymbolicLink()) return { kind: 'missing' };
     if (!stat.isDirectory()) throw new Error(`脏路径的父目录类型不受支持：${path}`);
   }
   const fullPath = join(project, path);
@@ -90,7 +90,9 @@ export function captureBaseline(path) {
       throw new Error(`尚不能重建脏子模块：${name}`);
     }
     const entry = snapshot(project, name, remaining);
-    if (entry.kind === 'file' && entry.bytes.subarray(0, 42).toString().startsWith('version https://git-lfs.github.com/spec/v1')) {
+    const attributes = gitOutput(project, ['check-attr', '-z', 'filter', '--', name]);
+    if (attributes.subarray(-5).equals(Buffer.from('\0lfs\0'))
+        || (entry.kind === 'file' && entry.bytes.subarray(0, 42).toString().startsWith('version https://git-lfs.github.com/spec/v1'))) {
       throw new Error(`尚不能重建 LFS 内容：${name}`);
     }
     const size = entry.bytes?.length ?? 0;
