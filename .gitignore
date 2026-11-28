@@ -1,0 +1,6 @@
+.codex-attachments/
+.DS_Store
+node_modules/
+dist/
+.env
+.env.*
