@@ -4,16 +4,20 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { executable } from './doctor.mjs';
 
+export function gitOutput(project, args, options = {}) {
+  const git = executable('git');
+  if (!git) throw new Error('当前宿主环境找不到 Git。');
+  const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  return execFileSync(git, ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-C', project, ...args], {
+    env: environment, timeout: 1500, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], ...options,
+  });
+}
+
 export function projectRoot(path) {
   if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) {
     throw new Error('请提供 Git 工作树的绝对路径。');
   }
-  const git = executable('git');
-  if (!git) throw new Error('当前宿主环境找不到 Git。');
-  const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const output = execFileSync(git, ['-C', realpathSync(path), 'rev-parse', '--show-toplevel'], {
-    env: environment, encoding: 'utf8', timeout: 1500, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
-  });
+  const output = gitOutput(realpathSync(path), ['rev-parse', '--show-toplevel'], { encoding: 'utf8' });
   return realpathSync(output.replace(/\n$/, ''));
 }
 

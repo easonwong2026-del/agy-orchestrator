@@ -35,6 +35,7 @@ export function capabilities() {
   return {
     platform: { os: platform(), release: release(), architecture: arch() },
     node: { path: process.execPath, version: process.version },
+    dataDirectory: process.env.PLUGIN_DATA ?? null,
     git: { path: executable('git') },
     codex: {
       path, version, identity: 'unknown', policy: 'behavior_unverified',
