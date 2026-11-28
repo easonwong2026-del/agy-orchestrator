@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { dataDirectory } from './data-directory.mjs';
 import { executable } from './doctor.mjs';
 
 export function gitOutput(project, args, options = {}) {
@@ -22,8 +23,8 @@ export function projectRoot(path) {
 }
 
 export function openState() {
-  const directory = process.env.PLUGIN_DATA;
-  if (!directory || !isAbsolute(directory)) throw new Error('宿主未提供绝对路径 PLUGIN_DATA。');
+  const directory = dataDirectory();
+  if (!directory || !isAbsolute(directory)) throw new Error('需要绝对路径 PLUGIN_DATA 或 AGY_ORCHESTRATOR_DATA_DIR。');
   process.umask(0o077);
   mkdirSync(directory, { mode: 0o700, recursive: true });
   const db = new DatabaseSync(join(directory, 'orchestrator-v1.sqlite'));

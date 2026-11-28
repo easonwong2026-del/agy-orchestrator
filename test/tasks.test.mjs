@@ -43,7 +43,8 @@ process.stdin.on('end', () => {
   if (!prompt.includes('missing terminal')) send({ type: 'turn.completed' });
 });
 `, { mode: 0o700 });
-  const env = { ...process.env, PLUGIN_DATA: join(directory, 'data'), AGY_CODEX_PATH: codex };
+  const env = { ...process.env, AGY_ORCHESTRATOR_DATA_DIR: join(directory, 'data'), AGY_CODEX_PATH: codex };
+  delete env.PLUGIN_DATA;
   delete env.AGY_CODEX_REVIEW_VERIFIED;
   const servers = [];
   function connect() {

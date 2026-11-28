@@ -2,7 +2,7 @@
 
 在 Antigravity 内调用本机 CLI 的工程任务编排插件。按照 PRD 1.1 从 Phase 0 和 M1 开始开发。
 
-当前预览版提供原生插件结构、`/bridge` Skill、MCP stdio、无模型预检和 Codex 连接内只读任务。只读任务可以在源工作树或隔离候选中运行。真实宿主安装、权限和续聊行为仍待验收。
+当前预览版提供原生插件结构、`/bridge` Skill、MCP stdio、无模型预检和 Codex 连接内只读任务。隔离候选只读流程已在 macOS arm64 的 Antigravity 桌面 App 验证，准确续聊仍待验收。
 
 按 [macOS 真机安装与验收说明](INSTALL.md) 安装到临时 Antigravity 项目，再验证 MCP、Codex 只读权限和候选任务。
 
@@ -36,7 +36,7 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 
 | 阶段 | 交付范围 | 状态 |
 | --- | --- | --- |
-| Phase 0 | Codex 权限和续聊、AGY 原生完成唤醒、hc launchd 保活 | Terminal 版本和参数预检已完成，App 行为待实测 |
+| Phase 0 | Codex 权限和续聊、AGY 原生完成唤醒、hc launchd 保活 | 已验证首次只读和 App MCP。续聊、唤醒和 hc 待验证 |
 | M1 | Codex 连接内运行、方案与任务状态、候选工作树、证据和回写 | 开发中 |
 | M2 | 后台托管、多 CLI、角色路由与人工接管 | 待开发 |
 | M3 | 设置和任务面板、三端验证与终态验收 | 待开发 |
@@ -45,8 +45,8 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 
 | PRD 验收项 | 已验证分支及环境 | 待验证 |
 | --- | --- | --- |
-| A13、A14、A19 | 本地 MCP 和模拟 CLI。异步状态、请求去重、stdin 交付以及协议输出隔离。 | 真实 AGY 对话、派发进程崩溃后的恢复。 |
+| A13、A14、A19 | 模拟 CLI 覆盖异步、去重与管道。真实 App 会话取得 `preparing` 回执和后续 Codex 终态。 | 派发进程崩溃后的恢复。 |
 | A30、A31、A37、A43 | 模拟 CLI。缺原生终态时受阻、复核与验证单列、执行中取消、常见凭据样例脱敏。 | 真实运行证据、准备阶段取消。 |
-| A25–A28 | 临时 Git 仓库和模拟 CLI。只采集增量，候选叠加脏内容并保留主索引。模拟 CLI 从任务指定的候选目录读到了未提交改动。 | 真实宿主运行、完整覆盖范围及规模测试。 |
-| A01、A02、A21–A24、A44 | 在 macOS arm64 的 Terminal 检测到 Codex 和 hc，Codex 首次及续聊参数可见。 | 在 AGY 进程中验证路径、安装、实际权限和准确续聊。 |
+| A25–A28 | 临时 Git 仓库、模拟 CLI 和真实 App。真实 Codex 在隔离候选中读到未提交的测试内容，源文件、HEAD 和暂存内容保持原样。 | 完整覆盖范围及规模测试。 |
+| A01、A02、A21–A24、A44 | macOS arm64、Antigravity 2.36.0、Codex CLI 0.171.0-alpha.13.2。工作区安装发现 `/bridge` 和 MCP，读取真实路径；非交互回合读取成功，Codex 内置 `:read-only` 沙箱拒绝测试写入。 | 续聊、转写、其他后端及版本的行为。 |
 | A15、A16、A20、A48 | 源码预检保留对应能力状态。 | 在 AGY 实测 hc launchd 和原生完成唤醒。 |

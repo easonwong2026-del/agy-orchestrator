@@ -1,6 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { isAbsolute, dirname, join, relative } from 'node:path';
 import { captureBaseline } from './baseline.mjs';
+import { dataDirectory } from './data-directory.mjs';
 import { gitOutput } from './state.mjs';
 
 function checkCheckout(project, head) {
@@ -52,7 +53,7 @@ export function prepareCandidate(project, checkActive = () => {}) {
   checkActive();
   checkCheckout(baseline.project, baseline.head);
   checkActive();
-  const dataDir = process.env.PLUGIN_DATA;
+  const dataDir = dataDirectory();
   if (!dataDir || !isAbsolute(dataDir)) throw new Error('插件数据路径不可用。');
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const storage = realpathSync(dataDir);

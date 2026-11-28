@@ -3,6 +3,7 @@ import { accessSync, constants, realpathSync } from 'node:fs';
 import { arch, platform, release } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { dataDirectory } from './data-directory.mjs';
 
 export function executable(name, env = process.env) {
   const configured = name === 'codex' && env.AGY_CODEX_PATH;
@@ -35,7 +36,7 @@ export function capabilities() {
   return {
     platform: { os: platform(), release: release(), architecture: arch() },
     node: { path: process.execPath, version: process.version },
-    dataDirectory: process.env.PLUGIN_DATA ?? null,
+    dataDirectory: dataDirectory(),
     git: { path: executable('git') },
     codex: {
       path, version, identity: 'unknown', policy: 'behavior_unverified',

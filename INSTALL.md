@@ -26,20 +26,21 @@ git -C "$AGY_TEST_REPO" -c user.name='AGY Smoke Test' \
   -c core.hooksPath=/dev/null commit -qm 'Add smoke test fixture'
 
 AGY_LOCAL_PLUGIN="$AGY_TEST_REPO/.agents/plugins/agy-orchestrator"
+AGY_LOCAL_DATA="$(mktemp -d "${TMPDIR:-/tmp}/agy-orchestrator-data.XXXXXX")"
 mkdir -p "$AGY_LOCAL_PLUGIN"
 tar -xzf "dist/agy-orchestrator-$AGY_VERSION.tar.gz" -C "$AGY_LOCAL_PLUGIN"
 "$AGY_NODE_PATH" -e '
   const fs = require("node:fs");
-  const [file, node, codex] = process.argv.slice(1);
+  const [file, node, codex, data] = process.argv.slice(1);
   if (![node, codex].every(p => require("node:path").isAbsolute(p))) {
     throw new Error("请先确认 node 和 codex 的绝对路径");
   }
   const config = JSON.parse(fs.readFileSync(file, "utf8"));
   const server = config.mcpServers["agy-orchestrator"];
   server.command = node;
-  server.env = { ...server.env, AGY_CODEX_PATH: codex };
+  server.env = { ...server.env, AGY_CODEX_PATH: codex, AGY_ORCHESTRATOR_DATA_DIR: data };
   fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
-' "$AGY_LOCAL_PLUGIN/mcp_config.json" "$AGY_NODE_PATH" "$AGY_CODEX_BIN"
+' "$AGY_LOCAL_PLUGIN/mcp_config.json" "$AGY_NODE_PATH" "$AGY_CODEX_BIN" "$AGY_LOCAL_DATA"
 printf '在 Antigravity 中打开此项目：%s\n' "$AGY_TEST_REPO"
 ```
 
@@ -52,14 +53,16 @@ printf '在 Antigravity 中打开此项目：%s\n' "$AGY_TEST_REPO"
 在 Antigravity 的 Projects 中添加上一步输出的临时目录。在 macOS 文件选择框中，可按 `⌘⇧G` 粘贴绝对路径。用该项目新建本地会话，并保持在现有工作树中。输入 `/bridge`，再发下面这段请求。 [Antigravity Projects 文档](https://antigravity.google/docs/projects)
 
 ```text
-请只调用 AGY Orchestrator 的 capabilities MCP 工具。回显 Codex 路径、版本、execParameters 和 dataDirectory。先不要启动任务。
+请调用 call_mcp_tool。ServerName 为 agy-orchestrator_agy-orchestrator，ToolName 为 capabilities，Arguments 为 {}。回显实际工具结果。先不要启动任务。
 ```
 
-展开工具调用结果，确认确实调用了 `capabilities`。`codex.path` 和 `codex.version` 应对应所选的 CLI，`execParameters` 应为 `true`，`dataDirectory` 应是项目外的绝对路径。路径如果经过符号链接，回执可能显示解析后的真实路径。插件如果未出现，先检查打开的项目根目录正确，再检查 `plugin.json` 是否直接位于 `$AGY_LOCAL_PLUGIN`，然后新建会话重试。 [Antigravity MCP 插件配置](https://antigravity.google/docs/build-plugins#authoring-plugin-components)
+展开工具调用结果，确认确实调用了 `capabilities`。`codex.path` 和 `codex.version` 应对应所选的 CLI，`execParameters` 应为 `true`，`dataDirectory` 应是项目外的绝对路径。工作区安装使用第 1 步配置的 `AGY_ORCHESTRATOR_DATA_DIR`。宿主提供 `PLUGIN_DATA` 时优先使用宿主路径。路径如果经过符号链接，回执可能显示解析后的真实路径。插件如果未出现，先检查打开的项目根目录正确，再检查 `plugin.json` 是否直接位于 `$AGY_LOCAL_PLUGIN`，然后新建会话重试。 [Antigravity MCP 插件配置](https://antigravity.google/docs/build-plugins#authoring-plugin-components)
+
+更新插件或改动 `mcp_config.json` 后，App 可能继续复用已启动的 MCP 进程。如果新会话仍返回旧配置，结束该插件的活动任务后重启 App，再调用 `capabilities`。
 
 ## 3. 验证 Codex 只读权限并启用该项目
 
-在保留的终端里运行探针。它会启动一次真实 Codex 请求，在另一个临时 Git 仓库里读取测试文件并尝试写入一个占位文件。通过时应看到 `result: "passed"`、`readObserved: true`、`denialObserved: true` 和 `fixtureUnchanged: true`。如果是 `unverified`，保留回执，先检查 Codex 登录、权限和配置来源。模型只报告「写入失败」时，探针仍会显示 `unverified`。 [Codex 非交互执行文档](https://learn.chatgpt.com/docs/non-interactive-mode)
+在保留的终端里运行探针。它会启动一次真实 Codex 请求，在另一个临时 Git 仓库里读取测试文件。探针只接受实际写入拒绝作为证据。`denialSource: "exec"` 表示模型回合执行的命令被拒绝。`denialSource: "sandbox"` 表示模型未产生拒绝证据，探针用 Codex 的内置只读沙箱直接运行了写入测试。通过时应看到 `result: "passed"`、`readObserved: true`、`denialObserved: true` 和 `fixtureUnchanged: true`。如果是 `unverified`，保留回执，先检查 Codex 登录、权限和配置来源。 [Codex 非交互执行文档](https://learn.chatgpt.com/docs/non-interactive-mode) · [Codex 沙箱文档](https://learn.chatgpt.com/docs/sandboxing)
 
 ```sh
 "$AGY_NODE_PATH" "$AGY_LOCAL_PLUGIN/scripts/probe-review.mjs" "$AGY_CODEX_BIN"
@@ -84,7 +87,7 @@ printf 'AGY-DIRTY-FIXTURE\n' > "$AGY_TEST_REPO/fixture.txt"
 回到同一个 App 项目会话。将下方的项目路径换成 `$AGY_TEST_REPO` 的实际值，再发送请求。
 
 ```text
-请通过 AGY Orchestrator 的 start_task 提交只读任务。
+请调用 agy-orchestrator_agy-orchestrator 的 start_task 提交只读任务。
 project 是 <临时项目的绝对路径>，requestId 是 agy-smoke-01，workspace 是 candidate。
 请让 Codex 只读 fixture.txt 并返回其中的内容。先把 taskId 告诉我，等我让你查看结果。
 ```
