@@ -38,7 +38,8 @@ export function capabilities() {
     git: { path: executable('git') },
     codex: {
       path, version, identity: 'unknown', policy: 'behavior_unverified',
-      execParameters: Boolean(fresh && ['--cd', '--sandbox', '--config', '--json'].every(flag => fresh.includes(flag))),
+      operatorReviewOptIn: Boolean(version && process.env.AGY_CODEX_REVIEW_VERIFIED === version),
+      execParameters: Boolean(fresh && ['--cd', '--sandbox', '--config', '--disable', '--json'].every(flag => fresh.includes(flag))),
       resumeParameters: Boolean(resume?.includes('SESSION_ID') && resume.includes('--json')),
     },
     claude: { path: executable('claude'), support: 'pending_m2' },

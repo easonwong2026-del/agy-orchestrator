@@ -1,0 +1,54 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, realpathSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { executable } from './doctor.mjs';
+
+export function projectRoot(path) {
+  if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0')) {
+    throw new Error('请提供 Git 工作树的绝对路径。');
+  }
+  const git = executable('git');
+  if (!git) throw new Error('当前宿主环境找不到 Git。');
+  const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const output = execFileSync(git, ['-C', realpathSync(path), 'rev-parse', '--show-toplevel'], {
+    env: environment, encoding: 'utf8', timeout: 1500, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  return realpathSync(output.replace(/\n$/, ''));
+}
+
+export function openState() {
+  const directory = process.env.PLUGIN_DATA;
+  if (!directory || !isAbsolute(directory)) throw new Error('宿主未提供绝对路径 PLUGIN_DATA。');
+  process.umask(0o077);
+  mkdirSync(directory, { mode: 0o700, recursive: true });
+  const db = new DatabaseSync(join(directory, 'orchestrator-v1.sqlite'));
+  db.exec(`
+    PRAGMA busy_timeout = 2000;
+    CREATE TABLE IF NOT EXISTS projects (
+      project TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+      revision INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY,
+      project TEXT NOT NULL REFERENCES projects(project),
+      request_id TEXT NOT NULL,
+      digest TEXT NOT NULL,
+      owner TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      codex_version TEXT NOT NULL,
+      deadline INTEGER NOT NULL,
+      state TEXT NOT NULL,
+      stop INTEGER NOT NULL DEFAULT 0,
+      evidence TEXT,
+      UNIQUE(project, request_id)
+    );
+  `);
+  return db;
+}
+
+export function settings(db, project) {
+  const saved = db.prepare('SELECT enabled, revision FROM projects WHERE project = ?').get(project);
+  return { project, enabled: saved?.enabled === 1, version: saved?.revision ?? 0, backend: 'codex', mode: 'review' };
+}

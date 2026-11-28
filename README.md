@@ -2,7 +2,7 @@
 
 在 Antigravity 内调用本机 CLI 的工程任务编排插件。按照 PRD 1.1 从 Phase 0 和 M1 开始开发。
 
-当前版本提供 Antigravity 原生插件结构、`/bridge` Skill、MCP stdio 和无模型能力预检。真实宿主安装、权限及会话行为仍需验收。
+当前预览版提供原生插件结构、`/bridge` Skill、MCP stdio、无模型预检和 Codex 连接内只读任务。测试使用模拟 CLI 验证任务控制流程。真实宿主安装、权限和续聊行为仍待验收。
 
 ## 本地验证
 
@@ -17,6 +17,18 @@ npm run package
 `doctor` 只执行版本和帮助命令。结果中的参数可用性与真实运行行为分别记录。GUI 的 PATH 可能比 Terminal 窄，必要时可为 MCP 进程提供绝对路径 `AGY_CODEX_PATH`。
 
 如果已安装 Antigravity CLI，可以运行 `agy plugin validate --strict .`，然后运行 `agy plugin install .`。安装后在 Antigravity 中调用 `capabilities` 获取宿主环境的报告。插件配置格式见 [Google 官方构建文档](https://antigravity.google/docs/build-plugins)。
+
+## 只读任务预览
+
+任务默认停用。部署者先在目标宿主验证 Codex 只读策略、加载的 MCP 服务与配置来源，再将 `AGY_CODEX_REVIEW_VERIFIED` 设为 `capabilities` 报告的完整 Codex 版本。这个环境变量记录部署者的确认，`doctor` 的帮助检查只提供参数证据。使用目标宿主为插件提供的 `PLUGIN_DATA` 启用指定 Git 工作树。
+
+```sh
+PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs enable /absolute/project
+```
+
+`get_settings` 读取持久设置。`start_task` 接受 `project`、`requestId` 和 `goal`，快速返回任务 ID。用 `get_task` 或 `get_result` 读取终态，或用 `cancel_task` 请求停止。连接内任务在连接断开时请求停止。执行端返回原生终态后仍需主模型复核。落盘内容包含有限的模型摘要和执行证据，原始 stdout、stderr 和提示词保留在运行过程内。命令使用 Codex 的只读沙箱和 `never` 审批策略，外部工具及 provider 按目标宿主实测确认。
+
+`disable` 停止接收该工作树的新任务。未确认归属的任务会阻止新的相关任务，自动恢复入口、候选修改、原生续聊和回写仍在开发中。
 
 ## 里程碑
 

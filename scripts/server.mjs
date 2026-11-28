@@ -1,8 +1,12 @@
+import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { capabilities } from './doctor.mjs';
+import { closeWorkers, taskTools } from './tasks.mjs';
 
 const supportedVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const manifest = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url)));
 const tools = {
+  ...taskTools,
   capabilities: {
     description: 'Check executable paths, parameter availability, and verification status without running a model.',
     inputSchema: { type: 'object', additionalProperties: false },
@@ -15,7 +19,7 @@ function dispatch(method, params = {}) {
     return {
       protocolVersion: supportedVersions.includes(params.protocolVersion) ? params.protocolVersion : supportedVersions[0],
       capabilities: { tools: {} },
-      serverInfo: { name: 'agy-orchestrator', version: '0.1.0' },
+      serverInfo: { name: manifest.name, version: manifest.version },
     };
   }
   if (method === 'ping') return {};
@@ -24,7 +28,15 @@ function dispatch(method, params = {}) {
   }
   if (method === 'tools/call' && Object.hasOwn(tools, params.name)) {
     try {
-      const data = tools[params.name].run(params.arguments ?? {});
+      const { inputSchema, run } = tools[params.name];
+      const args = params.arguments ?? {};
+      const props = inputSchema.properties ?? {};
+      if (typeof args !== 'object' || Array.isArray(args)
+          || Object.keys(args).some(key => !Object.hasOwn(props, key) || typeof args[key] !== props[key].type)
+          || inputSchema.required?.some(key => !Object.hasOwn(args, key))) {
+        throw new Error('工具参数与输入定义不符。');
+      }
+      const data = run(args);
       return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: data };
     } catch (error) {
       return { content: [{ type: 'text', text: error.message }], isError: true };
@@ -37,7 +49,9 @@ function send(message) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
 }
 
-createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
+const connection = createInterface({ input: process.stdin, crlfDelay: Infinity });
+connection.on('close', closeWorkers);
+connection.on('line', line => {
   let request;
   try {
     request = JSON.parse(line);
