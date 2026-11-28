@@ -46,9 +46,12 @@ function inspectParent(root, file, create) {
   return true;
 }
 
-export function prepareCandidate(project) {
+export function prepareCandidate(project, checkActive = () => {}) {
+  checkActive();
   const baseline = captureBaseline(project);
+  checkActive();
   checkCheckout(baseline.project, baseline.head);
+  checkActive();
   const dataDir = process.env.PLUGIN_DATA;
   if (!dataDir || !isAbsolute(dataDir)) throw new Error('插件数据路径不可用。');
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -67,8 +70,10 @@ export function prepareCandidate(project) {
   try {
     git(baseline.project, 'add', '--detach', worktree, baseline.head);
     registered = true;
+    checkActive();
     const removals = [...baseline.entries].sort(([a], [b]) => b.split('/').length - a.split('/').length);
     for (const [name, entry] of removals) {
+      checkActive();
       if (!inspectParent(worktree, name, false)) continue;
       const destination = join(worktree, name);
       const existing = lstat(destination);
@@ -79,6 +84,7 @@ export function prepareCandidate(project) {
       }
     }
     for (const [name, entry] of baseline.entries) {
+      checkActive();
       if (entry.kind === 'missing') continue;
       inspectParent(worktree, name, true);
       const destination = join(worktree, name);

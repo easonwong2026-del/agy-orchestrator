@@ -49,10 +49,34 @@ export function openState() {
       UNIQUE(project, request_id)
     );
   `);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const { user_version } = db.prepare('PRAGMA user_version').get();
+    if (user_version < 1) {
+      db.exec(`
+        ALTER TABLE tasks ADD COLUMN workspace TEXT NOT NULL DEFAULT 'source';
+        ALTER TABLE tasks ADD COLUMN run_directory TEXT;
+        ALTER TABLE tasks ADD COLUMN baseline_head TEXT;
+      `);
+    }
+    if (user_version < 2) {
+      db.exec(`
+        ALTER TABLE projects ADD COLUMN review_path TEXT;
+        ALTER TABLE projects ADD COLUMN review_version TEXT;
+        PRAGMA user_version = 2;
+      `);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    db.close();
+    throw error;
+  }
   return db;
 }
 
 export function settings(db, project) {
-  const saved = db.prepare('SELECT enabled, revision FROM projects WHERE project = ?').get(project);
-  return { project, enabled: saved?.enabled === 1, version: saved?.revision ?? 0, backend: 'codex', mode: 'review' };
+  const saved = db.prepare('SELECT enabled, revision, review_path, review_version FROM projects WHERE project = ?').get(project);
+  return { project, enabled: saved?.enabled === 1, version: saved?.revision ?? 0, backend: 'codex', mode: 'review',
+    confirmedReview: saved?.review_path ? { path: saved.review_path, version: saved.review_version } : null };
 }

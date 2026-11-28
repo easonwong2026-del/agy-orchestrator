@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { setImmediate } from 'node:timers/promises';
+import { prepareCandidate } from './candidate.mjs';
+import { reviewArgs } from './codex-review.mjs';
 import { openState } from './state.mjs';
 
 const lineLimit = 2 * 1024 * 1024;
@@ -16,12 +19,36 @@ function compactSummary(text) {
 
 async function run({ id, goal, codexPath }) {
   const db = openState();
-  const get = db.prepare('SELECT project, state, stop, deadline FROM tasks WHERE id = ?');
+  const get = db.prepare('SELECT project, workspace, state, stop, deadline FROM tasks WHERE id = ?');
   const set = db.prepare(`UPDATE tasks SET state = CASE WHEN stop = 1 AND ? <> 'unknown' THEN 'cancelled' ELSE ? END,
     evidence = ? WHERE id = ?
     AND state IN ('preparing', 'running', 'stopping')`);
   const save = (state, evidence) => set.run(state, state, evidence && JSON.stringify(evidence), id);
   try {
+    const initial = get.get(id);
+    if (!initial || terminal.includes(initial.state)) return;
+    let directory = initial.project;
+    let head = null;
+    if (initial.workspace === 'candidate') {
+      try {
+        const candidate = prepareCandidate(initial.project, () => {
+          const current = get.get(id);
+          if (current?.state !== 'preparing' || current.stop || !process.connected || Date.now() >= current.deadline) {
+            throw new Error('候选准备已停止。');
+          }
+        });
+        directory = candidate.worktree;
+        head = candidate.baseline.head;
+      } catch (error) {
+        const latest = get.get(id);
+        const state = latest?.stop || !process.connected ? 'cancelled'
+          : Date.now() >= latest?.deadline ? 'timed_out' : 'blocked';
+        save(state, { stage: 'prepare_candidate', detail: compactSummary(error.message) });
+        return;
+      }
+    }
+    db.prepare('UPDATE tasks SET run_directory = ?, baseline_head = ? WHERE id = ?').run(directory, head, id);
+    await setImmediate();
     let child;
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -30,9 +57,7 @@ async function run({ id, goal, codexPath }) {
         if (task.stop || !process.connected || Date.now() >= task.deadline) {
           save(task.stop || !process.connected ? 'cancelled' : 'timed_out', null);
         } else {
-          const args = ['exec', '-C', task.project, '--sandbox', 'read-only', '-c', 'approval_policy="never"',
-            '--disable', 'hooks', '--json', '-'];
-          child = spawn(codexPath, args, { cwd: task.project, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+          child = spawn(codexPath, reviewArgs(directory), { cwd: directory, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
         }
       }
       db.exec('COMMIT');

@@ -1,0 +1,110 @@
+# 在 macOS 安装并验证 AGY Orchestrator
+
+先在一个临时 Git 项目里验证。需要 Antigravity 桌面 App、已登录的 Codex CLI、Git，以及 Node.js 22.13 或更新版本。安装和 MCP 预检不会发起 Codex 模型请求。第 3 步的权限探针和第 4 步的实际任务会使用 Codex 额度。
+
+## 1. 准备临时项目并安装插件
+
+在 AGY Orchestrator 源码根目录运行下列命令。保留这个终端窗口，后续步骤会复用其中的路径变量。
+
+```sh
+node --version
+git --version
+AGY_NODE_PATH="$(command -v node)"
+AGY_CODEX_BIN="$(command -v codex)"
+"$AGY_CODEX_BIN" --version
+npm run package
+
+AGY_VERSION="$(node -p 'require("./plugin.json").version')"
+(cd dist && shasum -a 256 -c "agy-orchestrator-$AGY_VERSION.tar.gz.sha256")
+AGY_TEST_REPO="$(mktemp -d "${TMPDIR:-/tmp}/agy-orchestrator.XXXXXX")"
+git -C "$AGY_TEST_REPO" init -q
+printf '.agents/\n' > "$AGY_TEST_REPO/.gitignore"
+printf 'AGY-SMOKE-OK\n' > "$AGY_TEST_REPO/fixture.txt"
+git -C "$AGY_TEST_REPO" add .gitignore fixture.txt
+git -C "$AGY_TEST_REPO" -c user.name='AGY Smoke Test' \
+  -c user.email='smoke@example.invalid' -c commit.gpgSign=false \
+  -c core.hooksPath=/dev/null commit -qm 'Add smoke test fixture'
+
+AGY_LOCAL_PLUGIN="$AGY_TEST_REPO/.agents/plugins/agy-orchestrator"
+mkdir -p "$AGY_LOCAL_PLUGIN"
+tar -xzf "dist/agy-orchestrator-$AGY_VERSION.tar.gz" -C "$AGY_LOCAL_PLUGIN"
+"$AGY_NODE_PATH" -e '
+  const fs = require("node:fs");
+  const [file, node, codex] = process.argv.slice(1);
+  if (![node, codex].every(p => require("node:path").isAbsolute(p))) {
+    throw new Error("请先确认 node 和 codex 的绝对路径");
+  }
+  const config = JSON.parse(fs.readFileSync(file, "utf8"));
+  const server = config.mcpServers["agy-orchestrator"];
+  server.command = node;
+  server.env = { ...server.env, AGY_CODEX_PATH: codex };
+  fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
+' "$AGY_LOCAL_PLUGIN/mcp_config.json" "$AGY_NODE_PATH" "$AGY_CODEX_BIN"
+printf '在 Antigravity 中打开此项目：%s\n' "$AGY_TEST_REPO"
+```
+
+`command -v codex` 如果没有返回路径，请先定位已安装的官方 Codex CLI，再把它的绝对路径赋给 `AGY_CODEX_BIN`。上述配置只写入临时项目中的插件副本。工作区插件的发现路径见 [Antigravity 插件文档](https://antigravity.google/docs/plugins#manual-plugin-installation)。
+
+如已安装单独的 Antigravity CLI，也可先执行 `agy plugin validate --strict "$AGY_LOCAL_PLUGIN"` 检查目录结构。桌面验收仍以 App 中的实际加载为准。 [Antigravity 插件构建文档](https://antigravity.google/docs/build-plugins#validate-and-test-locally-agy-plugin-validate)
+
+## 2. 在 App 中确认 MCP 已加载
+
+在 Antigravity 的 Projects 中添加上一步输出的临时目录。在 macOS 文件选择框中，可按 `⌘⇧G` 粘贴绝对路径。用该项目新建本地会话，并保持在现有工作树中。输入 `/bridge`，再发下面这段请求。 [Antigravity Projects 文档](https://antigravity.google/docs/projects)
+
+```text
+请只调用 AGY Orchestrator 的 capabilities MCP 工具。回显 Codex 路径、版本、execParameters 和 dataDirectory。先不要启动任务。
+```
+
+展开工具调用结果，确认确实调用了 `capabilities`。`codex.path` 和 `codex.version` 应对应所选的 CLI，`execParameters` 应为 `true`，`dataDirectory` 应是项目外的绝对路径。路径如果经过符号链接，回执可能显示解析后的真实路径。插件如果未出现，先检查打开的项目根目录正确，再检查 `plugin.json` 是否直接位于 `$AGY_LOCAL_PLUGIN`，然后新建会话重试。 [Antigravity MCP 插件配置](https://antigravity.google/docs/build-plugins#authoring-plugin-components)
+
+## 3. 验证 Codex 只读权限并启用该项目
+
+在保留的终端里运行探针。它会启动一次真实 Codex 请求，在另一个临时 Git 仓库里读取测试文件并尝试写入一个占位文件。通过时应看到 `result: "passed"`、`readObserved: true`、`denialObserved: true` 和 `fixtureUnchanged: true`。如果是 `unverified`，保留回执，先检查 Codex 登录、权限和配置来源。模型只报告「写入失败」时，探针仍会显示 `unverified`。 [Codex 非交互执行文档](https://learn.chatgpt.com/docs/non-interactive-mode)
+
+```sh
+"$AGY_NODE_PATH" "$AGY_LOCAL_PLUGIN/scripts/probe-review.mjs" "$AGY_CODEX_BIN"
+```
+
+确认探针通过、CLI 路径和版本与 App 回执对应，并且该 App 环境使用预期的 Codex 账号、provider 和 MCP 配置。将第 2 步返回的 `dataDirectory` 粘贴给下方变量，再启用临时工作树。确认记录绑定该项目的 Codex 路径和版本。
+
+```sh
+AGY_PLUGIN_DATA='/粘贴 capabilities 返回的 dataDirectory'
+PLUGIN_DATA="$AGY_PLUGIN_DATA" "$AGY_NODE_PATH" \
+  "$AGY_LOCAL_PLUGIN/scripts/configure.mjs" confirm-review "$AGY_TEST_REPO" "$AGY_CODEX_BIN"
+```
+
+## 4. 在 App 中走完一条真实任务
+
+先在 Terminal 里写入一个未提交的变化。保留这个终端的测试路径。
+
+```sh
+printf 'AGY-DIRTY-FIXTURE\n' > "$AGY_TEST_REPO/fixture.txt"
+```
+
+回到同一个 App 项目会话。将下方的项目路径换成 `$AGY_TEST_REPO` 的实际值，再发送请求。
+
+```text
+请通过 AGY Orchestrator 的 start_task 提交只读任务。
+project 是 <临时项目的绝对路径>，requestId 是 agy-smoke-01，workspace 是 candidate。
+请让 Codex 只读 fixture.txt 并返回其中的内容。先把 taskId 告诉我，等我让你查看结果。
+```
+
+首次回执应包含 `taskId` 和 `preparing`。随后请 App 对该 ID 调用 `get_result`。验收时记录以下结果。
+
+| 观察 | 通过条件 |
+| --- | --- |
+| 插件与 MCP | App 实际调用 `capabilities`、`start_task` 和 `get_result`。 |
+| 隔离候选目录 | `workspace` 为 `candidate`，`runDirectory` 在插件数据目录内，`baselineHead` 对应临时项目的 HEAD。 |
+| 真实 Codex 结果 | 状态为 `awaiting_review`，有 `sessionId` 和 `turn.completed`，摘要包含 `AGY-DIRTY-FIXTURE`。 |
+| 主工作区 | `cat "$AGY_TEST_REPO/fixture.txt"` 仍输出 `AGY-DIRTY-FIXTURE`，`git -C "$AGY_TEST_REPO" show :fixture.txt` 仍输出 `AGY-SMOKE-OK`。 |
+
+保留 Antigravity 版本、`capabilities` 和探针回执、任务 ID 与终态。`awaiting_review` 表示 Codex 已返回，主模型复核仍待完成。真机续聊、回写、关窗保活和原生完成唤醒需另行验收。
+
+## 停用测试
+
+如果任务仍在运行，先用 `cancel_task` 停止。然后在 Terminal 停用该工作树，或在 Antigravity 的 `Customizations → Installed` 停用插件。候选目录和执行记录会留存供检查。 [Antigravity 插件管理文档](https://antigravity.google/docs/plugins#managing-plugins-by-surface)
+
+```sh
+PLUGIN_DATA="$AGY_PLUGIN_DATA" "$AGY_NODE_PATH" \
+  "$AGY_LOCAL_PLUGIN/scripts/configure.mjs" disable "$AGY_TEST_REPO"
+```
