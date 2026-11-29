@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { reviewBinding, sessionIdPattern } from './codex-review.mjs';
 import { capabilities } from './doctor.mjs';
 import { integrationResult, integrationTools } from './integration.mjs';
+import { groupState, taskEvents } from './progress.mjs';
 import { gitOutput, openState, projectRoot, settings } from './state.mjs';
 
 const active = "'preparing', 'running', 'stopping', 'unknown'";
@@ -35,15 +36,27 @@ function task(project, id) {
   return row;
 }
 
+function recordedState(row) {
+  if (row.owner === owner || !['preparing', 'running', 'stopping'].includes(row.state)) return row.state;
+  if (row.runner_pid && Date.now() - row.heartbeat_at < 6000) {
+    try { process.kill(row.runner_pid, 0); return row.state; } catch { /* The recording is older than the process. */ }
+  }
+  if (row.state === 'preparing' && row.created_at && Date.now() - row.created_at < 3000) return 'preparing';
+  return 'unknown';
+}
+
 function view(row) {
-  const orphaned = row.owner !== owner && ['preparing', 'running', 'stopping'].includes(row.state);
+  const status = recordedState(row);
   const integration = row.mode === 'fix' ? integrationResult(state().prepare('SELECT id, state, journal FROM integrations WHERE task_id = ? ORDER BY rowid DESC LIMIT 1')
     .get(row.id)) : null;
   return {
     taskId: row.id, runId: row.id, project: row.project, mode: row.mode,
+    title: row.title ?? (row.mode === 'fix' ? '候选修复' : 'Codex 只读检查'),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
     parentTaskId: row.parent_id, workflowId: row.workflow_id ?? row.id,
     workspace: row.workspace, runDirectory: row.run_directory, baselineHead: row.baseline_head,
-    state: orphaned ? 'unknown' : row.state,
+    state: status,
     outcome: row.state === 'awaiting_review' ? 'pending_host_review' : 'unconfirmed',
     verification: row.verification ? JSON.parse(row.verification) : 'unverified', deadline: new Date(row.deadline).toISOString(),
     integration, stopRequested: row.stop === 1,
@@ -52,13 +65,14 @@ function view(row) {
   };
 }
 
-function start({ project: path, requestId, goal, workspace = 'source', parentTaskId = null, mode = 'review' }) {
+function start({ project: path, requestId, goal, title, workspace = 'source', parentTaskId = null, mode = 'review' }) {
   if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(requestId)) {
     throw new Error('requestId 必须由 8–100 个字母、数字、下划线或连字符组成。');
   }
   if (typeof goal !== 'string' || !goal.trim() || Buffer.byteLength(goal) > 16 * 1024) {
     throw new Error('请提供非空任务说明，最大 16 KiB。');
   }
+  if (title !== undefined && (Buffer.byteLength(title) > 240 || /[\r\n\0]/.test(title))) throw new Error('标题须为不超过 240 字节的单行文字。');
   if (!['source', 'candidate'].includes(workspace)) throw new Error('workspace 必须是 source 或 candidate。');
   const project = projectRoot(path);
   const parent = parentTaskId ? task(project, parentTaskId) : null;
@@ -123,10 +137,10 @@ function start({ project: path, requestId, goal, workspace = 'source', parentTas
       throw new Error('工作树已有活动或未知任务，或已达到两个并发任务的上限。');
     }
     database.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
-      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, project, requestId, digest, owner, profile.version, codex.version, deadline, workspace, parentTaskId,
-        session, parent?.binding ?? null, parent?.run_directory ?? null, parent?.baseline_head ?? null, workflowId, workflowDeadline, mode);
+        session, parent?.binding ?? null, parent?.run_directory ?? null, parent?.baseline_head ?? null, workflowId, workflowDeadline, mode, title?.trim() || null);
     database.exec('COMMIT');
   } catch (error) {
     database.exec('ROLLBACK');
@@ -169,8 +183,46 @@ function cancel(args) {
   return view(task(current.project, current.taskId));
 }
 
+function recover({ project: path, taskId }) {
+  const project = projectRoot(path);
+  const row = task(project, taskId);
+  if (recordedState(row) !== 'unknown') return view(row);
+  if (!row.cli_pid || !row.runner_pid) throw new Error('这条旧记录没有完整的进程证据，需要本机确认。');
+  try {
+    process.kill(row.runner_pid, 0);
+    throw new Error('原执行器仍存在，请稍后重新检查。');
+  } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  const cleanup = groupState(row.cli_pid);
+  if (!['group_absent', 'zombies_only'].includes(cleanup)) throw new Error('原进程组仍有活动成员，保留占用。');
+  const evidence = row.evidence ? JSON.parse(row.evidence) : {};
+  const completed = evidence.exitCode === 0 && evidence.nativeTerminal === 'turn.completed' && !evidence.outputIncomplete
+    && !evidence.stopReason && sessionIdPattern.test(evidence.sessionId ?? '') && (!row.session_target || row.session_target === evidence.sessionId);
+  const next = row.stop ? 'cancelled' : completed ? 'awaiting_review' : 'interrupted';
+  state().prepare(`UPDATE tasks SET state = ?, evidence = ? WHERE id = ? AND state = ? AND runner_pid = ? AND cli_pid = ?`)
+    .run(next, JSON.stringify({ ...evidence, processCleanup: cleanup }), taskId, row.state, row.runner_pid, row.cli_pid);
+  return view(task(project, taskId));
+}
+
 const project = { type: 'string', description: 'Absolute path to the active Git worktree.' };
 const taskId = { type: 'string' };
+const title = { type: 'string', description: 'Short task title for the panel. Leave out credentials and raw source text.' };
+
+function listTasks({ project: path, limit = 20 }) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 30) throw new Error('任务列表大小须为 1 至 30。');
+  const project = projectRoot(path);
+  const rows = state().prepare(`SELECT t.*, (SELECT state FROM integrations WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1) AS integration_state
+    FROM tasks t WHERE project = ? ORDER BY
+    (state IN ('preparing','running','stopping','unknown')) DESC, rowid DESC LIMIT ?`).all(project, limit);
+  return { project, settings: settings(state(), project), tasks: rows.map(row => ({ taskId: row.id, mode: row.mode,
+    title: row.title ?? (row.mode === 'fix' ? '候选修复' : 'Codex 只读检查'), state: recordedState(row), workspace: row.workspace,
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : null, integration: row.integration_state })) };
+}
+
+export function dashboard({ project: selected }) {
+  if (selected) return listTasks({ project: selected });
+  const projects = state().prepare('SELECT project, enabled FROM projects ORDER BY enabled DESC, project LIMIT 100').all();
+  return { projects: projects.map(({ project, enabled }) => ({ project, enabled: Boolean(enabled) })) };
+}
 
 function tool(description, properties, run, required = Object.keys(properties)) {
   return { description, inputSchema: { type: 'object', properties, required, additionalProperties: false }, run };
@@ -180,13 +232,21 @@ export const taskTools = {
   ...integrationTools(state),
   get_settings: tool('Read fixed Codex settings for the active Git worktree.', { project }, args => settings(state(), projectRoot(args.project))),
   start_task: tool('Submit an authorized, read-only engineering review asynchronously.', {
-    project, requestId: { type: 'string' }, goal: { type: 'string' },
+    project, title, requestId: { type: 'string' }, goal: { type: 'string' },
     workspace: { type: 'string', enum: ['source', 'candidate'], description: 'Review the current worktree or a new isolated copy. Defaults to source.' },
   }, start, ['project', 'requestId', 'goal']),
   resume_task: tool('Resume exactly the recorded Codex session. Default read-only. Use fix only for explicitly authorized candidate edits.', {
-    project, taskId, requestId: { type: 'string' }, goal: { type: 'string' }, mode: { type: 'string', enum: ['review', 'fix'] },
+    project, taskId, title, requestId: { type: 'string' }, goal: { type: 'string' }, mode: { type: 'string', enum: ['review', 'fix'] },
   }, ({ taskId: parentTaskId, ...args }) => start({ ...args, parentTaskId }), ['project', 'taskId', 'requestId', 'goal']),
   get_task: tool('Read task status and bounded evidence.', { project, taskId }, get),
   get_result: tool('Read available execution evidence and verification status.', { project, taskId }, get),
+  list_tasks: tool('Show recent tasks, including current active runs, for the selected Git worktree.',
+    { project, limit: { type: 'number' } }, listTasks, ['project']),
+  read_events: tool('Read a task timeline from the optional after cursor.', { project, taskId, after: { type: 'number' } }, args => {
+    const current = get(args);
+    return { taskId: current.taskId, state: current.state, ...taskEvents(state(), current.taskId, args.after) };
+  }, ['project', 'taskId']),
+  list_projects: { ...tool('Show configured worktrees in the local task panel.', {}, dashboard), _meta: { ui: { visibility: ['app'] } } },
   cancel_task: tool('Record a stop request for an active task.', { project, taskId }, cancel),
+  recover_task: tool('Recheck the recorded, exited runner and release a task only if its CLI group has no active processes.', { project, taskId }, recover),
 };

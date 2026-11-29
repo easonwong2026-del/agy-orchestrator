@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { prepareCandidate } from './candidate.mjs';
 import { candidateWriteVerified, reviewArgs, reviewBinding, sessionIdPattern } from './codex-review.mjs';
+import { groupState, recordEvent } from './progress.mjs';
 import { gitOutput, openState } from './state.mjs';
 
 const lineLimit = 2 * 1024 * 1024;
@@ -25,12 +26,15 @@ async function run({ id, goal, codexPath }) {
     evidence = ? WHERE id = ?
     AND state IN ('preparing', 'running', 'stopping')`);
   const save = (state, evidence) => set.run(state, state, evidence && JSON.stringify(evidence), id);
+  const heartbeat = db.prepare('UPDATE tasks SET runner_pid = ?, heartbeat_at = ? WHERE id = ?');
   try {
     const initial = get.get(id);
     if (!initial || terminal.includes(initial.state)) return;
+    heartbeat.run(process.pid, Date.now(), id);
     let directory = initial.run_directory ?? initial.project;
     let head = initial.baseline_head;
     if (initial.workspace === 'candidate' && !initial.session_target) {
+      recordEvent(db, id, 'preparing_candidate');
       try {
         const candidate = prepareCandidate(initial.project, () => {
           const current = get.get(id);
@@ -40,6 +44,7 @@ async function run({ id, goal, codexPath }) {
         });
         directory = candidate.worktree;
         head = candidate.baseline.head;
+        recordEvent(db, id, 'candidate_ready');
       } catch (error) {
         const latest = get.get(id);
         const state = latest?.stop || !process.connected ? 'cancelled'
@@ -93,6 +98,7 @@ async function run({ id, goal, codexPath }) {
       sessionId: null, nativeTerminal: null, executorSummary: null, stdoutBytes: 0, stderrBytes: 0,
       resumedSessionId: initial.session_target,
       signal: null, exitCode: null, outputIncomplete: false, processCleanup: 'unconfirmed',
+      commandCount: 0,
     };
     let partial = Buffer.alloc(0);
     let dropping = false;
@@ -100,6 +106,8 @@ async function run({ id, goal, codexPath }) {
     let force;
     let late;
     let disconnected = false;
+    let lastActivity = 0;
+    let lastHeartbeat = Date.now();
     let finish;
     const closed = new Promise(resolve => { finish = resolve; });
     child.once('close', (code, signal) => finish({ code, signal }));
@@ -134,7 +142,13 @@ async function run({ id, goal, codexPath }) {
         const data = JSON.parse(line.toString('utf8'));
         if (data.type === 'thread.started' && typeof data.thread_id === 'string' && sessionIdPattern.test(data.thread_id)) {
           evidence.sessionId = data.thread_id;
+          recordEvent(db, id, 'codex_connected');
           if (initial.session_target && data.thread_id !== initial.session_target) stop('session_mismatch');
+        }
+        if (data.type === 'item.completed' && data.item?.type === 'command_execution') evidence.commandCount++;
+        if (['item.started', 'item.completed'].includes(data.type) && Date.now() - lastActivity >= 1000) {
+          lastActivity = Date.now();
+          recordEvent(db, id, 'codex_activity');
         }
         if (['turn.completed', 'turn.failed'].includes(data.type)) evidence.nativeTerminal = data.type;
         if (data.type === 'item.completed' && data.item?.type === 'agent_message') {
@@ -174,6 +188,10 @@ async function run({ id, goal, codexPath }) {
     const monitor = setInterval(() => {
       try {
         const current = get.get(id);
+        if (Date.now() - lastHeartbeat >= 2000) {
+          lastHeartbeat = Date.now();
+          heartbeat.run(process.pid, lastHeartbeat, id);
+        }
         if (!current || current.state === 'unknown') stop('ownership_unknown');
         else if (current.stop || disconnected) stop('cancelled');
         else if (Date.now() >= current.deadline) stop('timed_out');
@@ -189,7 +207,8 @@ async function run({ id, goal, codexPath }) {
     child.on('error', () => { evidence.outputIncomplete = true; });
     child.on('spawn', () => {
       try {
-        const accepted = db.prepare("UPDATE tasks SET state = 'running' WHERE id = ? AND state = 'preparing' AND stop = 0").run(id);
+        const accepted = db.prepare("UPDATE tasks SET state = 'running', cli_pid = ? WHERE id = ? AND state = 'preparing' AND stop = 0")
+          .run(child.pid, id);
         if (!accepted.changes || !process.connected) {
           child.stdin.destroy();
           stop('cancelled');
@@ -205,6 +224,7 @@ async function run({ id, goal, codexPath }) {
     });
 
     const result = await closed;
+    if (result && partial.length && !dropping) event(partial);
     process.off('disconnect', onDisconnect);
     clearInterval(monitor);
     clearTimeout(force);
@@ -216,19 +236,21 @@ async function run({ id, goal, codexPath }) {
     const { code, signal } = result;
     evidence.exitCode = code;
     evidence.signal = signal;
-    if (partial.length && !dropping) event(partial);
     if (child.pid) {
-      try {
-        process.kill(-child.pid, 0);
-      } catch (error) {
-        evidence.processCleanup = error.code === 'ESRCH' ? 'group_absent' : 'unknown';
+      evidence.processCleanup = groupState(child.pid);
+      if (evidence.processCleanup === 'unconfirmed') recordEvent(db, id, 'checking_cleanup');
+      for (let i = 0; i < 8 && evidence.processCleanup === 'unconfirmed'; i++) {
+        await delay(400);
+        heartbeat.run(process.pid, Date.now(), id);
+        evidence.processCleanup = groupState(child.pid);
       }
     } else {
       evidence.processCleanup = 'no_child';
     }
     const latest = get.get(id);
     const completed = code === 0 && evidence.sessionId && evidence.nativeTerminal === 'turn.completed' && !evidence.outputIncomplete;
-    const final = !['group_absent', 'no_child'].includes(evidence.processCleanup) || stopReason === 'ownership_unknown' ? 'unknown'
+    evidence.stopReason = stopReason ?? null;
+    const final = !['group_absent', 'zombies_only', 'no_child'].includes(evidence.processCleanup) || stopReason === 'ownership_unknown' ? 'unknown'
       : latest?.stop || stopReason === 'cancelled' ? 'cancelled'
       : stopReason === 'timed_out' || Date.now() >= latest?.deadline ? 'timed_out'
       : completed && !stopReason ? 'awaiting_review' : 'blocked';

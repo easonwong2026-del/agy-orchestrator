@@ -1,5 +1,13 @@
 # 在 macOS 安装并验证 AGY Orchestrator
 
+## 本机安装与日常使用
+
+在源码目录执行 `npm run install:local`，再打开 Antigravity 新会话。安装器会把插件放到本机插件目录，并记录运行时与数据目录。打开左侧 **AGY 任务**，在已启用的工作树中直接开始只读检查、查看进度与结果，或按 **停止任务**。会话里也可以直接说「让 Codex 只读检查当前项目，并打开任务面板」。更新后如果会话仍加载旧工具，等当前任务结束后重启 Antigravity。
+
+工作树须单独启用。完成下文权限探针后，把本机 App `capabilities` 结果中的 `dataDirectory` 用作 `PLUGIN_DATA`，再运行 `node scripts/configure.mjs confirm-review /absolute/project /absolute/codex`。之前由安装器安装的版本可以用同一命令更新。
+
+## 用临时项目验收
+
 先在一个临时 Git 项目里验证。需要 Antigravity 桌面 App、已登录的 Codex CLI、Git，以及 Node.js 22.13 或更新版本。安装和 MCP 预检不会发起 Codex 模型请求。第 3 步的权限探针和第 4 步的实际任务会使用 Codex 额度。
 
 ## 1. 准备临时项目并安装插件

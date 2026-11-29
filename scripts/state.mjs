@@ -85,8 +85,33 @@ export function openState() {
           pid INTEGER NOT NULL, state TEXT NOT NULL, journal TEXT NOT NULL,
           UNIQUE(task_id, version)
         );
-        PRAGMA user_version = 4;
       `);
+    }
+    if (user_version < 5) {
+      db.exec(`
+        ALTER TABLE tasks ADD COLUMN title TEXT;
+        ALTER TABLE tasks ADD COLUMN created_at INTEGER;
+        ALTER TABLE tasks ADD COLUMN updated_at INTEGER;
+        ALTER TABLE tasks ADD COLUMN runner_pid INTEGER;
+        ALTER TABLE tasks ADD COLUMN heartbeat_at INTEGER;
+        CREATE INDEX tasks_project_queue ON tasks(project, created_at DESC);
+        CREATE TABLE task_events (
+          id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL,
+          FOREIGN KEY(task_id) REFERENCES tasks(id)
+        );
+        CREATE INDEX task_events_task ON task_events(task_id, id DESC);
+        CREATE TRIGGER tasks_created AFTER INSERT ON tasks BEGIN
+          UPDATE tasks SET created_at = unixepoch() * 1000, updated_at = unixepoch() * 1000 WHERE id = NEW.id;
+          INSERT INTO task_events(task_id, at, kind) VALUES (NEW.id, unixepoch() * 1000, NEW.state);
+        END;
+        CREATE TRIGGER tasks_transition AFTER UPDATE OF state ON tasks WHEN NEW.state <> OLD.state BEGIN
+          UPDATE tasks SET updated_at = unixepoch() * 1000 WHERE id = NEW.id;
+          INSERT INTO task_events(task_id, at, kind) VALUES (NEW.id, unixepoch() * 1000, NEW.state);
+        END;
+      `);
+    }
+    if (user_version < 6) {
+      db.exec('ALTER TABLE tasks ADD COLUMN cli_pid INTEGER; PRAGMA user_version = 6;');
     }
     db.exec('COMMIT');
   } catch (error) {

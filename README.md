@@ -4,6 +4,12 @@
 
 当前预览版提供 Antigravity 插件、Codex 连接内任务、按原会话 ID 续聊、隔离候选修复、文件内容核验和受控回写。只读流程已在 macOS arm64 的 Antigravity 桌面 App 验证。
 
+## 日常使用
+
+在已启用的 Antigravity 项目里说「让 Codex 只读检查当前项目，并打开任务面板」。也可以点击左侧的 **AGY 任务**，选择工作树，直接发起只读任务、查看进度与结果，或停止活动任务。没有面板的客户端可以用 `list_tasks` 和 `read_events`。历史任务与阶段记录保存在本机，面板重新打开后会重新加载。
+
+在 macOS 上运行 `npm run install:local` 可将插件安装到 Antigravity 本机插件目录，并固定当前 Node 和 Codex 的可执行路径。启用按 Git 工作树生效。首次配置见 [安装与启用](INSTALL.md)。
+
 按 [macOS 真机安装与验收说明](INSTALL.md) 安装到临时 Antigravity 项目，再验证 MCP、Codex 只读权限和候选任务。
 
 ## 本地验证
@@ -52,4 +58,5 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 | A25–A28 | 临时 Git 仓库、模拟 CLI 和真实 App。真实 Codex 在隔离候选中读到未提交的测试内容，源文件、HEAD 和暂存内容保持原样。 | 完整覆盖范围及规模测试。 |
 | A01、A02、A21–A24、A44 | macOS arm64、Antigravity 2.36.0、Codex CLI 0.171.0-alpha.13.2。真实 MCP 流程按 ID 续接 A（即使 B 更新），App 中转为候选修复后仍返回 A 的会话 ID 和独有的标记。Codex 路径专用配置实测允许候选内写入、拒绝候选外测试写入。 | 其他后端及版本的行为。 |
 | A32、A34–A36、A40 | 真实 App 的候选验收和回写均通过，主工作区得到预期内容，Git 索引字节和 HEAD 保持不变。真实 CLI 与 MCP 测试验证同文件冲突阻断、无关漂移的默认回写和严格模式阻断。回归测试覆盖验证失效、取消优先、部分失败恢复及保留外部新编辑。 | 严格模式自动重建和项目命令验证，以及真实宿主进程强退后的恢复。 |
+| A12、A45 | Antigravity 2.36.0 真机。全局安装后从面板直接启动真实 Codex、自动观察阶段和原生返回结果、停止另一个任务，重开后读取持久记录。回归测试检查 MCP UI 资源和按任务游标读取事件。 | 跨宿主界面和版本兼容性。 |
 | A15、A16、A20、A48 | 源码预检保留对应能力状态。 | 在 AGY 实测 hc launchd 和原生完成唤醒。 |

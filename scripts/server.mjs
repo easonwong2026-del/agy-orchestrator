@@ -1,12 +1,21 @@
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { capabilities } from './doctor.mjs';
-import { closeWorkers, taskTools } from './tasks.mjs';
+import { closeWorkers, dashboard, taskTools } from './tasks.mjs';
 
 const supportedVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const manifest = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url)));
+const panel = { uri: `ui://agy-orchestrator/${manifest.version}/tasks.html`, name: '项目任务', mimeType: 'text/html;profile=mcp-app' };
 const tools = {
   ...taskTools,
+  open_dashboard: {
+    description: 'Open the Antigravity task panel for the current project. The tool also returns a text summary.',
+    inputSchema: { type: 'object', properties: { project: { type: 'string' } }, additionalProperties: false },
+    _meta: { ui: { resourceUri: panel.uri }, 'com.google.antigravity/ui': {
+      entrypoints: [{ type: 'aux_pane', title: 'AGY 任务' }, { type: 'global', title: 'AGY 任务' }],
+    } },
+    run: args => args.project ? dashboard(args) : { message: '在任务面板选择工作树，或在对话中使用 list_tasks 指定项目。' },
+  },
   capabilities: {
     description: 'Check executable paths, parameter availability, and verification status without running a model.',
     inputSchema: { type: 'object', additionalProperties: false },
@@ -18,13 +27,18 @@ async function dispatch(method, params = {}) {
   if (method === 'initialize') {
     return {
       protocolVersion: supportedVersions.includes(params.protocolVersion) ? params.protocolVersion : supportedVersions[0],
-      capabilities: { tools: {} },
+      capabilities: { tools: {}, resources: {} },
       serverInfo: { name: manifest.name, version: manifest.version },
     };
   }
   if (method === 'ping') return {};
+  if (method === 'resources/list') return { resources: [panel] };
+  if (method === 'resources/read' && params.uri === panel.uri) {
+    return { contents: [{ uri: panel.uri, mimeType: panel.mimeType, text: readFileSync(new URL('../ui/tasks.html', import.meta.url), 'utf8'),
+      _meta: { ui: { csp: {}, prefersBorder: false } } }] };
+  }
   if (method === 'tools/list') {
-    return { tools: Object.entries(tools).map(([name, { description, inputSchema }]) => ({ name, description, inputSchema })) };
+    return { tools: Object.entries(tools).map(([name, { run, ...schema }]) => ({ name, ...schema })) };
   }
   if (method === 'tools/call' && Object.hasOwn(tools, params.name)) {
     try {

@@ -1,10 +1,11 @@
 {
   "name": "agy-orchestrator",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.13" },
   "scripts": {
+    "install:local": "node scripts/install-local.mjs",
     "doctor": "node scripts/doctor.mjs",
     "test": "node --test",
     "package": "node scripts/package.mjs"

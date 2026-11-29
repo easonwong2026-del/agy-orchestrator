@@ -3,6 +3,7 @@ import { closeSync, fchmodSync, fsyncSync, linkSync, openSync, readFileSync, rea
 import { dirname, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { captureBaseline, snapshot } from './baseline.mjs';
+import { recordEvent } from './progress.mjs';
 import { gitOutput, projectRoot, settings } from './state.mjs';
 
 const budget = 8 * 1024 * 1024;
@@ -191,6 +192,7 @@ export function integrationTools(state) {
       const verification = { status: 'passed', kind: 'file_checks', version: plan.version, inputs,
         files: plan.changes.map(({ name }) => name) };
       db.prepare('UPDATE tasks SET verification = ? WHERE id = ?').run(JSON.stringify(verification), taskId);
+      recordEvent(db, taskId, 'candidate_verified');
       return verification;
     });
   }
@@ -224,6 +226,7 @@ export function integrationTools(state) {
       const journal = { head: plan.baseline.head, headName: plan.baseline.headName, files, drift, cursor: 0 };
       db.prepare("INSERT INTO integrations VALUES (?, ?, ?, ?, ?, 'applying', ?)")
         .run(id, taskId, project, version, process.pid, JSON.stringify(journal));
+      recordEvent(db, taskId, 'applying');
       return { id, journal };
     });
     if (op.prior) return op.prior;
@@ -252,11 +255,13 @@ export function integrationTools(state) {
           }
         }
         save.run('applied', JSON.stringify(journal), id);
+        recordEvent(db, taskId, 'applied');
       });
       return integrationResult({ id, state: 'applied', journal: JSON.stringify(journal) });
     } catch (error) {
       const status = journal.cursor ? 'needs_recovery' : 'stopped';
       save.run(status, JSON.stringify(journal), id);
+      recordEvent(db, taskId, status);
       return { integrationId: id, status, detail: error.message };
     }
   }
@@ -287,6 +292,7 @@ export function integrationTools(state) {
       }
       const status = remaining.length ? 'needs_recovery' : 'recovered';
       db.prepare('UPDATE integrations SET state = ?, journal = ? WHERE id = ?').run(status, JSON.stringify({ ...journal, remaining }), integrationId);
+      recordEvent(db, row.task_id, status);
       return { integrationId, status, remaining };
     });
   }

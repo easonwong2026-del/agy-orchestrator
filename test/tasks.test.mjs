@@ -107,7 +107,7 @@ process.stdin.on('end', () => {
 
   try {
     const connection = connect();
-    const request = { requestId: 'request-01', goal: 'review packaging' };
+    const request = { requestId: 'request-01', goal: 'review packaging', title: 'Verify package' };
     assert.equal((await connection.call('start_task', request)).isError, true);
     assert.equal(spawnSync(process.execPath, [script('configure'), 'enable', project], { env }).status, 0);
     assert.equal((await connection.call('start_task', request)).isError, true);
@@ -119,6 +119,13 @@ process.stdin.on('end', () => {
     assert.equal((await connection.call('start_task', { ...request, goal: 'different goal' })).isError, true);
     assert.equal((await connection.call('start_task', { ...request, workspace: 'candidate' })).isError, true);
     const result = await waitFor(connection, first.taskId, 'awaiting_review');
+    assert.equal(result.title, 'Verify package');
+    const listing = await connection.call('list_tasks', { limit: 5 });
+    assert.equal(listing.tasks[0].taskId, first.taskId);
+    assert.equal(listing.tasks[0].title, 'Verify package');
+    const timeline = await connection.call('read_events', { taskId: first.taskId });
+    assert.deepEqual(timeline.events.map(event => event.kind), ['preparing', 'running', 'codex_connected', 'codex_activity', 'awaiting_review']);
+    assert.deepEqual((await connection.call('read_events', { taskId: first.taskId, after: timeline.cursor })).events, []);
     assert.equal(result.outcome, 'pending_host_review');
     assert.equal(result.verification, 'unverified');
     assert.equal(result.evidence.executorSummary, 'Findings. api_key: [REDACTED]');
