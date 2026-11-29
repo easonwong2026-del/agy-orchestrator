@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { reviewBinding } from './codex-review.mjs';
+import { taskDiff } from './diff.mjs';
 
 export const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -131,4 +132,58 @@ export function noteReviewPage(db, taskId, page) {
 export function reviewComplete(db, taskId, version) {
   return Boolean(db.prepare('SELECT 1 FROM candidate_reviews WHERE task_id = ? AND version = ? AND diff_done = 1 AND files_done = 1')
     .get(taskId, version));
+}
+
+export function latestSemanticReview(db, taskId, diffVersion) {
+  return db.prepare(`SELECT id, task_id, project, workflow_id, candidate_id, diff_version, candidate_version,
+    verification_version, conclusion, issues, source, created_at, consumed
+    FROM semantic_reviews WHERE task_id = ? AND diff_version = ? ORDER BY created_at DESC, id DESC LIMIT 1`)
+    .get(taskId, diffVersion) ?? null;
+}
+
+export function semanticReviewView(row) {
+  if (!row) return 'unrecorded';
+  return { conclusion: row.conclusion, issues: row.issues, verificationVersion: row.verification_version,
+    diffVersion: row.diff_version, candidateVersion: row.candidate_version, source: row.source,
+    recordedAt: new Date(row.created_at).toISOString(), consumed: row.consumed === 1 };
+}
+
+// The record is the model's declared judgement, not proof of an authenticated Google identity.
+export function recordSemanticReview(db, row, { diffVersion, verificationVersion, conclusion, issues }) {
+  if (typeof diffVersion !== 'string' || !/^[a-f0-9]{64}$/.test(diffVersion)) throw new Error('请提供本次复核的 diffVersion。');
+  if (!['pass', 'fail'].includes(conclusion)) throw new Error('语义复核结论必须是 pass 或 fail。');
+  if (typeof issues !== 'string' || Buffer.byteLength(issues) > 4096 || (conclusion === 'fail' && !issues.trim())) {
+    throw new Error('请用不超过 4 KiB 的文字记录复核结论与问题。');
+  }
+  if (!reviewComplete(db, row.id, diffVersion)) throw new Error('请先读完该候选版本的全部差异页和文件清单页。');
+  const page = taskDiff(row, { version: diffVersion });
+  if (!page.complete) throw new Error('候选差异不完整，不能登记语义复核。');
+  const verification = row.verification && JSON.parse(row.verification);
+  if (verification?.status !== 'passed' || verification.version !== verificationVersion) {
+    throw new Error('请绑定该候选当前通过的核验版本。');
+  }
+  if (verification.diffVersion && verification.diffVersion !== diffVersion) {
+    throw new Error('核验绑定的差异版本与本次复核不一致。');
+  }
+  db.prepare(`INSERT INTO semantic_reviews (task_id, project, workflow_id, candidate_id, diff_version,
+    candidate_version, verification_version, conclusion, issues, source, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'model_declared', ?)`)
+    .run(row.id, row.project, row.workflow_id ?? row.id, basename(dirname(row.run_directory)), diffVersion,
+      verification.candidateVersion ?? verification.version, verificationVersion, conclusion, issues.trim(), Date.now());
+  return { diffVersion, verificationVersion, conclusion, issues: issues.trim(),
+    testsRun: verification.kind === 'managed_checks',
+    review: semanticReviewView(latestSemanticReview(db, row.id, diffVersion)) };
+}
+
+export function requireSemanticReview(db, row, verification) {
+  if (!verification?.diffVersion) throw new Error('该候选没有绑定差异版本，请重新核验。');
+  const page = taskDiff(row, { version: verification.diffVersion });
+  if (page.version !== verification.diffVersion) throw new Error('候选差异已变化，请重新核验。');
+  if (!page.complete) throw new Error('候选差异不完整，不能回写。');
+  const review = latestSemanticReview(db, row.id, verification.diffVersion);
+  if (!review) throw new Error('回写前需要记录通过的语义复核。');
+  if (review.conclusion !== 'pass') throw new Error('语义复核未通过，不能回写。');
+  if (review.verification_version !== verification.version) throw new Error('语义复核绑定的核验证据已变化，请重新复核。');
+  if (review.consumed) throw new Error('该语义复核已被使用，请重新复核。');
+  return review;
 }

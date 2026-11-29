@@ -147,6 +147,27 @@ export function openState() {
         PRAGMA user_version = 9;
       `);
     }
+    if (user_version < 10) {
+      db.exec(`
+        CREATE TABLE semantic_reviews (
+          id INTEGER PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id),
+          project TEXT NOT NULL,
+          workflow_id TEXT NOT NULL,
+          candidate_id TEXT NOT NULL,
+          diff_version TEXT NOT NULL,
+          candidate_version TEXT NOT NULL,
+          verification_version TEXT NOT NULL,
+          conclusion TEXT NOT NULL CHECK (conclusion IN ('pass', 'fail')),
+          issues TEXT NOT NULL,
+          source TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          consumed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX semantic_reviews_task ON semantic_reviews(task_id, diff_version, created_at DESC);
+        PRAGMA user_version = 10;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');

@@ -9,7 +9,7 @@ import { capabilities } from './doctor.mjs';
 import { reviewAuthorization, taskPlan } from './execution-plan.mjs';
 import { recordEvent } from './progress.mjs';
 import { gitOutput, projectRoot, settings } from './state.mjs';
-import { hash, registeredTest, reviewComplete, testEnvironment } from './validation.mjs';
+import { hash, registeredTest, requireSemanticReview, reviewComplete, testEnvironment } from './validation.mjs';
 import { checkParents, directoryPlan, prepareParents, recoverDirectories } from './writeback-directories.mjs';
 
 const budget = 8 * 1024 * 1024;
@@ -111,6 +111,7 @@ export function authorizeApply(db, project, taskId, version) {
     if ((row.requires_managed || registeredTest(db, project)) && proof.kind !== 'managed_checks') {
       throw new Error('此候选需要托管测试证据。');
     }
+    requireSemanticReview(db, row, proof);
     db.prepare('UPDATE tasks SET apply_approval = ? WHERE id = ?').run(version, taskId);
     return { project, taskId, version, authorization: 'local_operator' };
   });
@@ -309,7 +310,8 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       if (!idle(db, project)) throw new Error('工作树仍有活动任务或回写待恢复。');
       const row = getFix(db, project, taskId);
       const plan = candidatePlan(row, inputs);
-      const verification = { status: 'passed', kind: 'file_checks', version: plan.version, inputs,
+      const verification = { status: 'passed', kind: 'file_checks', version: plan.version,
+        candidateVersion: plan.version, diffVersion: taskDiff(row).version, inputs,
         files: verifyFileExpectations(plan, checks) };
       db.prepare('UPDATE tasks SET verification = ? WHERE id = ?').run(JSON.stringify(verification), taskId);
       recordEvent(db, taskId, 'candidate_verified');
@@ -348,6 +350,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         checkedDiff(db, row, verification.diffVersion);
       }
       if (row.apply_approval !== version) throw new Error('请先在本机授权此候选版本回写。');
+      const review = requireSemanticReview(db, row, verification);
       const drift = workingDiff(row, plan, verification.inputs, strict);
       const directories = directoryPlan(project, plan.changes);
       let remaining = budget;
@@ -364,6 +367,8 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       const journal = { head: plan.baseline.head, headName: plan.baseline.headName, files, directories, drift, cursor: 0, tested: managed,
         authorization: 'local_operator',
         ...(managed && { testRevision: registration.revision }) };
+      const consumed = db.prepare('UPDATE semantic_reviews SET consumed = 1 WHERE id = ? AND consumed = 0').run(review.id);
+      if (!consumed.changes) throw new Error('该语义复核已被使用，请重新复核。');
       db.prepare("INSERT INTO integrations VALUES (?, ?, ?, ?, ?, 'applying', ?)")
         .run(id, taskId, project, version, process.pid, JSON.stringify(journal));
       db.prepare('UPDATE tasks SET apply_approval = NULL WHERE id = ?').run(taskId);

@@ -8,7 +8,7 @@ import { activePlanSettings, backendInput, requireCodex, resolvePlan, reviewAuth
 import { integrationResult, integrationTools } from './integration.mjs';
 import { groupState, taskEvents } from './progress.mjs';
 import { gitOutput, openState, projectRoot, settings } from './state.mjs';
-import { noteReviewPage, registeredTest } from './validation.mjs';
+import { latestSemanticReview, noteReviewPage, recordSemanticReview, registeredTest, semanticReviewView } from './validation.mjs';
 
 const active = "'preparing', 'running', 'stopping', 'unknown'";
 const worker = fileURLToPath(new URL('./worker.mjs', import.meta.url));
@@ -277,6 +277,15 @@ export const taskTools = {
     project, taskId, title, requestId: { type: 'string' }, goal: { type: 'string' }, cli: backendInput,
     mode: { type: 'string', enum: ['review', 'fix'] },
   }, ({ taskId: parentTaskId, ...args }) => start({ ...args, parentTaskId }), ['project', 'taskId', 'requestId', 'goal']),
+  record_semantic_review: tool('Record the model-declared semantic review for one candidate version after every diff page and file-list page was read. '
+    + 'This is a claim, not authenticated identity, and a passing record is required before writeback.', {
+    project, taskId, diffVersion: { type: 'string' }, verificationVersion: { type: 'string' },
+    conclusion: { type: 'string', enum: ['pass', 'fail'] }, issues: { type: 'string' },
+  }, args => {
+    const project = projectRoot(args.project);
+    const row = task(project, args.taskId);
+    return recordSemanticReview(state(), row, args);
+  }, ['project', 'taskId', 'diffVersion', 'verificationVersion', 'conclusion', 'issues']),
   get_task: tool('Read task status and bounded evidence.', { project, taskId }, get),
   get_result: tool('Read execution evidence and, for an isolated candidate, the real B→W diff. '
     + 'The diff and the change list page independently: use cursor/nextCursor for the diff and changesCursor/changesNextCursor for the list, '
@@ -290,7 +299,9 @@ export const taskTools = {
     const current = view(row);
     if (!args.diff) return current;
     const page = taskDiff(row, { cursor: args.cursor, limit: args.limit, changesCursor: args.changesCursor, version: args.version });
-    return { ...current, ...page, reviewComplete: noteReviewPage(state(), row.id, page), semanticReview: 'unrecorded' };
+    const reviewComplete = noteReviewPage(state(), row.id, page);
+    return { ...current, ...page, reviewComplete,
+      semanticReview: semanticReviewView(latestSemanticReview(state(), row.id, page.version)) };
   }, ['project', 'taskId']),
   list_tasks: tool('Show recent tasks, including current active runs, for the selected Git worktree.',
     { project, limit: { type: 'number' } }, listTasks, ['project']),
