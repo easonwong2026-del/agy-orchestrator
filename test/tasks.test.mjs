@@ -83,6 +83,34 @@ process.stdin.on('end', () => {
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   }
+
+  async function readAll(connection, taskId) {
+    let cursor = 0;
+    let changesCursor;
+    let version;
+    for (let guard = 0; guard < 40; guard += 1) {
+      const page = await connection.call('get_result', { taskId, diff: true, limit: 32768, cursor,
+        ...(changesCursor === undefined ? {} : { changesCursor }), ...(version ? { version } : {}) });
+      version ??= page.version;
+      cursor = page.nextCursor;
+      changesCursor = page.changesNextCursor ?? changesCursor;
+      if (!page.truncated && !page.changesTruncated) return page;
+    }
+    throw new Error('candidate pages did not finish');
+  }
+
+  async function recordReview(connection, taskId, verificationVersion, conclusion = 'pass') {
+    const page = await readAll(connection, taskId);
+    const result = await connection.call('record_semantic_review', { taskId, diffVersion: page.version, verificationVersion,
+      conclusion, issues: conclusion === 'pass' ? 'fixture review' : 'fixture issue' });
+    if (result.isError) throw new Error(`record review failed: ${result.content[0].text}`);
+    return result;
+  }
+
+  async function authorize(connection, taskId, version) {
+    await recordReview(connection, taskId, version);
+    configure('authorize-apply', project, taskId, version);
+  }
   function connect() {
     const child = spawn(process.execPath, [script('server')], { env, stdio: ['pipe', 'pipe', 'inherit'] });
     servers.push(child);
@@ -251,7 +279,7 @@ process.stdin.on('end', () => {
     const apply = { taskId: one.taskId, version: passed.version };
     assert.match((await reopened.call('apply_result', apply)).content[0].text, /先在本机授权/);
     assert.equal((await reopened.call('apply_result', { ...apply, authorized: true })).isError, true);
-    configure('authorize-apply', project, one.taskId, passed.version);
+    await authorize(reopened, one.taskId, passed.version);
     writeFileSync(original, 'simultaneous user edit\n');
     assert.equal((await reopened.call('apply_result', apply)).isError, true);
     assert.equal(readFileSync(original, 'utf8'), 'simultaneous user edit\n');
@@ -268,6 +296,9 @@ process.stdin.on('end', () => {
     assert.equal(applied.status, 'applied');
     assert.equal(applied.final, 'not_reverified');
     assert.equal((await reopened.call('apply_result', apply)).integrationId, applied.integrationId);
+    const history = await reopened.call('get_result', { taskId: one.taskId, diff: true });
+    assert.equal(history.semanticReview.conclusion, 'pass');
+    assert.equal(history.semanticReview.current, false);
     assert.equal(readFileSync(original, 'utf8'), 'fixed\n');
     assert.equal(spawnSync('git', ['-C', project, 'show', ':fixture.txt'], { encoding: 'utf8' }).stdout, 'working\n');
     assert.deepEqual(readFileSync(join(project, '.git/index')), indexBefore);
@@ -279,7 +310,7 @@ process.stdin.on('end', () => {
       'fixture.txt': hash('fixed\n'), 'nested/second.txt': hash('second fixed\n'),
     } });
     assert.equal(secondPlan.status, 'passed');
-    configure('authorize-apply', project, two.taskId, secondPlan.version);
+    await authorize(reopened, two.taskId, secondPlan.version);
     const nested = join(project, 'nested');
     chmodSync(nested, 0o500);
     let interrupted;
@@ -301,7 +332,7 @@ process.stdin.on('end', () => {
 
     const three = await fix('three', 'fix one file');
     const lastPlan = await reopened.call('verify_candidate', { taskId: three.taskId, checks: { 'fixture.txt': hash('fixed\n') } });
-    configure('authorize-apply', project, three.taskId, lastPlan.version);
+    await authorize(reopened, three.taskId, lastPlan.version);
     const [stopped, cancel] = await reopened.callPair(['apply_result', { taskId: three.taskId, version: lastPlan.version }],
       ['cancel_task', { taskId: three.taskId }]);
     assert.equal(cancel.stopRequested, true);
@@ -402,14 +433,18 @@ process.stdin.on('end', () => {
     assert.equal(externalProof.commandChecks.externalInputCount, 1);
     managedApply.version = externalProof.version;
     assert.match((await reopened.call('apply_result', managedApply)).content[0].text, /先在本机授权/);
-    configure('authorize-apply', project, managed.taskId, managedApply.version);
+    const rejected = await recordReview(reopened, managed.taskId, managedApply.version, 'fail');
+    assert.equal(rejected.review.conclusion, 'fail');
+    assert.match(spawnSync(process.execPath, [script('configure'), 'authorize-apply', project, managed.taskId, managedApply.version],
+      { env, encoding: 'utf8' }).stderr, /未通过/);
+    await authorize(reopened, managed.taskId, managedApply.version);
     writeFileSync(externalScript, 'process.exit(0)');
     assert.match((await reopened.call('apply_result', managedApply)).content[0].text, /配置或环境已变化/);
     writeFileSync(externalScript, passingCommand);
     const finalCheck = await reopened.call('verify_candidate', { ...passing, requestId: 'test-managed-06' });
     await waitFor(reopened, finalCheck.taskId, 'verified');
     managedApply.version = (await reopened.call('get_result', { taskId: managed.taskId })).verification.version;
-    configure('authorize-apply', project, managed.taskId, managedApply.version);
+    await authorize(reopened, managed.taskId, managedApply.version);
     assert.equal((await reopened.call('apply_result', managedApply)).final, 'candidate_command_checks_passed');
     assert.equal(readFileSync(original, 'utf8'), 'fixed\n');
 

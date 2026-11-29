@@ -7,10 +7,12 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { prepareCandidate } from '../scripts/candidate.mjs';
+import { taskDiff } from '../scripts/diff.mjs';
 import { authorizeApply, integrationTools } from '../scripts/integration.mjs';
 import { openState } from '../scripts/state.mjs';
+import { noteReviewPage, recordSemanticReview } from '../scripts/validation.mjs';
 
-function fixture(t, changes) {
+function fixture(t, changes, { review } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'agy-new-parents-')));
   const original = process.env.PLUGIN_DATA;
   process.env.PLUGIN_DATA = join(root, 'data');
@@ -52,9 +54,17 @@ function fixture(t, changes) {
   const checks = Object.fromEntries(Object.entries(changes).map(([name, body]) =>
     [name, createHash('sha256').update(body).digest('hex')]));
   const { version } = tools.verify_candidate.run({ project, taskId, checks });
-  authorizeApply(db, project, taskId, version);
+  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId);
+  const page = taskDiff(row);
+  noteReviewPage(db, taskId, page);
+  if (review !== null) {
+    recordSemanticReview(db, row, { diffVersion: page.version, verificationVersion: version,
+      conclusion: review ?? 'pass', issues: review === 'fail' ? 'fixture issue' : 'fixture review' });
+    if (review !== 'fail') authorizeApply(db, project, taskId, version);
+  }
   return {
-    root, project, db,
+    root, project, db, worktree, version, page, tools, taskId,
+    authorize: () => authorizeApply(db, project, taskId, version),
     indexUnchanged: () => assert.deepEqual(readFileSync(indexPath), index),
     apply: () => tools.apply_result.run({ project, taskId, version }),
     recover: integrationId => tools.recover_apply.run({ project, integrationId }),
@@ -126,4 +136,62 @@ test('recovers a partial interrupted apply in reverse and preserves external and
   assert.equal(run.recover(partial.integrationId).status, 'recovered');
   assert(!existsSync(join(run.project, 'new')));
   run.indexUnchanged();
+});
+
+test('a candidate without a semantic review cannot be authorized', async t => {
+  const context = fixture(t, { 'note.txt': 'written\n' }, { review: null });
+  assert.throws(() => context.authorize(), /语义复核/);
+  await assert.rejects(context.apply(), /先在本机授权/);
+});
+
+test('a failed semantic review blocks authorization even when file checks pass', t => {
+  const context = fixture(t, { 'note.txt': 'written\n' }, { review: 'fail' });
+  assert.equal(context.page.complete, true);
+  assert.throws(() => context.authorize(), /未通过/);
+});
+
+test('changing the candidate after the review invalidates writeback', t => {
+  const context = fixture(t, { 'note.txt': 'written\n' });
+  writeFileSync(join(context.worktree, 'note.txt'), 'changed after review\n');
+  assert.throws(() => context.authorize(), /已变化/);
+});
+
+test('a legacy verification without a diff version must be re-verified', t => {
+  const context = fixture(t, { 'note.txt': 'written\n' }, { review: null });
+  const proof = JSON.parse(context.db.prepare('SELECT verification FROM tasks WHERE id = ?').get('test-candidate').verification);
+  delete proof.diffVersion;
+  context.db.prepare('UPDATE tasks SET verification = ? WHERE id = ?').run(JSON.stringify(proof), 'test-candidate');
+  assert.throws(() => context.authorize(), /差异版本/);
+});
+
+test('a new review invalidates the previous local authorization', async t => {
+  const context = fixture(t, { 'note.txt': 'written\n' }, { review: null });
+  const row = () => context.db.prepare('SELECT * FROM tasks WHERE id = ?').get(context.taskId);
+  const record = (conclusion, issues) => recordSemanticReview(context.db, row(), {
+    diffVersion: context.page.version, verificationVersion: context.version, conclusion, issues,
+  });
+
+  record('pass', 'ok');
+  context.authorize();
+  record('fail', 'found a problem');
+  await assert.rejects(context.apply(), /先在本机授权/);
+  record('pass', 'ok again');
+  await assert.rejects(context.apply(), /先在本机授权/);
+  context.authorize();
+  assert.equal((await context.apply()).status, 'applied');
+});
+
+test('re-verification drops the previous local authorization', async t => {
+  const context = fixture(t, { 'note.txt': 'written\n' });
+  const checks = { 'note.txt': createHash('sha256').update('written\n').digest('hex') };
+  context.tools.verify_candidate.run({ project: context.project, taskId: context.taskId, checks });
+  await assert.rejects(context.apply(), /先在本机授权/);
+});
+
+test('concurrent applies consume one authorization at most once', async t => {
+  const context = fixture(t, { 'note.txt': 'written\n' });
+  const [first, second] = await Promise.all([context.apply(), context.apply()]);
+  assert.equal(first.integrationId, second.integrationId);
+  assert.equal(readFileSync(join(context.project, 'note.txt'), 'utf8'), 'written\n');
+  assert.equal(context.db.prepare('SELECT COUNT(*) AS count FROM integrations WHERE task_id = ?').get(context.taskId).count, 1);
 });
