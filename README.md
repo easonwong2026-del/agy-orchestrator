@@ -2,13 +2,15 @@
 
 在 Antigravity 内调用本机 CLI 的工程任务编排插件。按照 PRD 1.1 从 Phase 0 和 M1 开始开发。
 
-当前预览版提供 Antigravity 插件、Codex 连接内任务、按原会话 ID 续聊、隔离候选修复、文件内容核验和受控回写。只读流程已在 macOS arm64 的 Antigravity 桌面 App 验证。
+当前预览版可在 Antigravity 面板直接操作本机 CLI，也提供 Codex 只读任务、按原会话 ID 续聊、隔离候选修复、文件内容核验和受控回写。
 
 ## 日常使用
 
+在 Antigravity 左侧插件菜单打开 **CLI 终端**，选择已启用的 Git 工作树和已安装的 CLI，点击 **启动终端**。续聊、权限确认、修改、中断和退出都在 CLI 自己的界面操作。只要插件 MCP 服务保持运行，重新打开面板即可接回原来的终端。
+
 在已启用的 Antigravity 项目里说「让 Codex 只读检查当前项目，并打开任务面板」。也可以点击左侧的 **AGY 任务**，选择工作树，直接发起只读任务、查看进度与结果，或停止活动任务。没有面板的客户端可以用 `list_tasks` 和 `read_events`。历史任务与阶段记录保存在本机，面板重新打开后会重新加载。
 
-在 macOS 上运行 `npm run install:local` 可将插件安装到 Antigravity 本机插件目录，并固定当前 Node 和 Codex 的可执行路径。启用按 Git 工作树生效。首次配置见 [安装与启用](INSTALL.md)。
+在 macOS 上运行 `npm ci` 和 `npm run install:local` 可将插件安装到 Antigravity 本机插件目录，并固定当前 Node 和已找到的 CLI 路径。启用按 Git 工作树生效。首次配置见 [安装与启用](INSTALL.md)。
 
 按 [macOS 真机安装与验收说明](INSTALL.md) 安装到临时 Antigravity 项目，再验证 MCP、Codex 只读权限和候选任务。
 
@@ -17,6 +19,7 @@
 使用 Node.js 22.13 或更新版本和 Git。
 
 ```sh
+npm ci
 npm test
 npm run doctor
 npm run package

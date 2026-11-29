@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { capabilities } from './doctor.mjs';
+import { executable } from './doctor.mjs';
 
 const source = fileURLToPath(new URL('../', import.meta.url));
 const target = process.argv[2] ?? join(homedir(), '.gemini', 'config', 'plugins', 'agy-orchestrator');
@@ -13,8 +13,9 @@ if (process.argv.length > 3 || !isAbsolute(target) || !isAbsolute(data)) {
 }
 
 const manifest = JSON.parse(readFileSync(join(source, 'plugin.json'), 'utf8'));
-const codex = capabilities().codex;
-if (!codex.path || !codex.execParameters) throw new Error('没有找到支持非交互执行的 Codex CLI。');
+const clis = Object.fromEntries(['codex', 'claude', 'codebuddy'].map(name => [name, executable(name)]));
+if (!Object.values(clis).some(Boolean)) throw new Error('请先安装 Codex、Claude Code 或 CodeBuddy。');
+if (!existsSync(join(source, 'node_modules', 'node-pty'))) throw new Error('请先在源码目录执行 npm ci。');
 const state = join(data, 'orchestrator-v1.sqlite');
 if (existsSync(state)) {
   const db = new DatabaseSync(state, { readOnly: true });
@@ -35,14 +36,18 @@ let backup;
 let replaced = false;
 let removeBackup = false;
 try {
-  for (const name of ['plugin.json', 'mcp_config.json', 'scripts', 'skills', 'rules', 'ui', 'README.md', 'INSTALL.md']) {
-    cpSync(join(source, name), join(stage, name), { recursive: true });
+  for (const name of ['plugin.json', 'mcp_config.json', 'scripts', 'skills', 'rules', 'ui', 'node_modules', 'README.md', 'INSTALL.md']) {
+    cpSync(join(source, name), join(stage, name), {
+      recursive: true,
+      filter: path => process.platform === 'win32' || !path.includes('/node-pty/prebuilds/win32-'),
+    });
   }
   const configPath = join(stage, 'mcp_config.json');
   const config = JSON.parse(readFileSync(configPath, 'utf8'));
   const server = config.mcpServers['agy-orchestrator'];
   server.command = process.execPath;
-  server.env = { ...server.env, AGY_CODEX_PATH: codex.path, AGY_ORCHESTRATOR_DATA_DIR: realpathSync(data) };
+  server.env = { ...server.env, AGY_ORCHESTRATOR_DATA_DIR: realpathSync(data) };
+  for (const [name, path] of Object.entries(clis)) if (path) server.env[`AGY_${name.toUpperCase()}_PATH`] = path;
   writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
   writeFileSync(join(stage, '.agy-managed-install.json'), JSON.stringify({ name: manifest.name, version: manifest.version }));
   if (existsSync(target)) {
@@ -67,4 +72,4 @@ try {
   if (backup && (removeBackup || !replaced)) rmSync(backup, { recursive: true, force: true });
 }
 
-console.log(JSON.stringify({ version: manifest.version, plugin: target, dataDirectory: realpathSync(data), codex: codex.path }, null, 2));
+console.log(JSON.stringify({ version: manifest.version, plugin: target, dataDirectory: realpathSync(data), ...clis }, null, 2));

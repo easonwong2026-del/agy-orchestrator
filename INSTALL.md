@@ -2,9 +2,25 @@
 
 ## 本机安装与日常使用
 
-在源码目录执行 `npm run install:local`，再打开 Antigravity 新会话。安装器会把插件放到本机插件目录，并记录运行时与数据目录。打开左侧 **AGY 任务**，在已启用的工作树中直接开始只读检查、查看进度与结果，或按 **停止任务**。会话里也可以直接说「让 Codex 只读检查当前项目，并打开任务面板」。更新后如果会话仍加载旧工具，等当前任务结束后重启 Antigravity。
+在源码目录执行 `npm ci` 和 `npm run install:local`，再打开 Antigravity 新会话。安装器会把插件放到本机插件目录，并记录运行时、已安装的 CLI 路径和数据目录。更新后如果仍加载旧工具，先退出该插件的活动终端并结束活动任务，再重启 Antigravity。
 
-工作树须单独启用。完成下文权限探针后，把本机 App `capabilities` 结果中的 `dataDirectory` 用作 `PLUGIN_DATA`，再运行 `node scripts/configure.mjs confirm-review /absolute/project /absolute/codex`。之前由安装器安装的版本可以用同一命令更新。
+### 交互式 CLI 终端
+
+把安装器显示的 `dataDirectory` 和工作树绝对路径填入下方命令。之前已启用的工作树可直接使用。
+
+```sh
+PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs enable /absolute/project
+```
+
+1. 在 Antigravity 左侧插件菜单打开 **CLI 终端**，或在会话右侧点 **＋ → Plugins → CLI 终端**。选择工作树和已安装的 Codex、Claude Code 或 CodeBuddy，点击 **启动终端**。
+2. 在终端里输入只读请求，例如让 CLI 返回当前目录名。确认能看到实时响应，拖动面板时 CLI 界面会随窗口调整。可用 CLI 原生按键或命令中断、续聊、确认权限以及退出。
+3. 切到其他页面再打开 **CLI 终端**。应能看到上一条指令，并能在原会话中接着输入。插件 MCP 服务重启会结束其终端进程。需要恢复历史会话时，请用 CLI 自带的恢复功能。
+
+交互终端在所选工作树直接启动 CLI，使用它自身的账号、配置和权限。插件在内存中保留最近的终端输出用于重连，CLI 自身的会话保存规则继续生效。
+
+### 自动只读任务
+
+打开左侧 **AGY 任务**，可发起 Codex 只读任务、查看进度或停止活动任务。首次使用须完成下文权限探针。将本机 App `capabilities` 结果中的 `dataDirectory` 用作 `PLUGIN_DATA`，再运行 `node scripts/configure.mjs confirm-review /absolute/project /absolute/codex`。
 
 ## 用临时项目验收
 
@@ -20,6 +36,7 @@ git --version
 AGY_NODE_PATH="$(command -v node)"
 AGY_CODEX_BIN="$(command -v codex)"
 "$AGY_CODEX_BIN" --version
+npm ci
 npm run package
 
 AGY_VERSION="$(node -p 'require("./plugin.json").version')"

@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLI 终端</title>
+<style>
+/* xterm.css */
+:root { color-scheme: dark; font: 13px system-ui, sans-serif; color: #dbe3ee; background: #10141b; }
+body { margin: 0; display: flex; flex-direction: column; height: 100vh; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; background: #191f29; }
+select, button { padding: 5px 8px; border: 1px solid #435067; border-radius: 5px; color: inherit; background: #252e3c; font: inherit; }
+#project { max-width: min(100%, 440px); }
+button:enabled { cursor: pointer; }
+:disabled { opacity: .55; }
+#status { color: #b8c4d6; margin-left: auto; }
+#terminal { flex: 1; min-height: 0; overflow: hidden; padding: 8px 10px; }
+</style>
+<header>
+  <select id="project" aria-label="Git 工作树" disabled></select>
+  <select id="cli" aria-label="CLI" disabled></select>
+  <button id="start" disabled>启动终端</button>
+  <span id="status" role="status">正在连接插件…</span>
+</header>
+<div id="terminal" aria-label="交互式终端"></div>
+<script>/* xterm.js */</script>
+<script>/* addon-fit.js */</script>
+<script>
+const byId = id => document.getElementById(id);
+const project = byId('project');
+const cli = byId('cli');
+const start = byId('start');
+const area = byId('terminal');
+const status = value => { byId('status').textContent = value; };
+const terminal = new Terminal({
+  theme: { background: '#10141b', foreground: '#dbe3ee' },
+  fontFamily: 'Menlo, Consolas, monospace',
+  fontSize: 13,
+  scrollback: 3000,
+});
+const fit = new FitAddon.FitAddon();
+terminal.loadAddon(fit);
+terminal.open(area);
+
+const pending = new Map();
+let sequence = 0;
+let access;
+let connection;
+let connecting = false;
+let replaying = false;
+let input = '';
+let timer;
+let polling = false;
+let visible = true;
+
+function post(message) {
+  window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
+}
+
+function request(method, params) {
+  const id = ++sequence;
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => { pending.delete(id); reject(new Error('终端连接响应超时。')); }, 10000);
+    pending.set(id, { resolve, reject, timeout });
+    post({ id, method, params });
+  });
+}
+
+window.addEventListener('message', event => {
+  if (event.source !== window.parent || event.data?.jsonrpc !== '2.0') return;
+  const response = event.data;
+  const reply = pending.get(response.id);
+  if (!reply) return;
+  pending.delete(response.id);
+  clearTimeout(reply.timeout);
+  if (response.error) reply.reject(new Error(response.error.message));
+  else reply.resolve(response.result);
+});
+
+async function call(name, args = {}) {
+  const reply = await request('tools/call', { name, arguments: args });
+  if (reply.isError) throw new Error(reply.content?.[0]?.text ?? '终端连接失败。');
+  if (!reply._meta?.terminal) throw new Error('当前 Antigravity 未返回终端连接数据。');
+  return reply._meta.terminal;
+}
+
+function size() {
+  return { cols: terminal.cols, rows: terminal.rows };
+}
+
+function schedule(delay = 0) {
+  clearTimeout(timer);
+  if (connection && visible && !polling) timer = setTimeout(poll, delay);
+}
+
+async function poll() {
+  const current = connection;
+  if (!current || polling) return;
+  polling = true;
+  const boundary = input.charCodeAt(8192);
+  const keys = input.slice(0, boundary >= 0xdc00 && boundary <= 0xdfff ? 8191 : 8192);
+  input = input.slice(keys.length);
+  let delay = 150;
+  try {
+    const result = await call('terminal_io', { access, id: current.id, cursor: current.cursor, ...size(),
+      ...(keys && { input: keys }) });
+    if (current !== connection) return;
+    if (result.truncated) terminal.reset();
+    if (result.output) {
+      replaying = current.cursor < current.replayTo;
+      try { await new Promise(resolve => terminal.write(result.output, resolve)); }
+      finally { replaying = false; }
+    }
+    if (current !== connection) return;
+    current.cursor = result.cursor;
+    if (result.exitCode !== null && !result.more) {
+      status(result.signal ? `CLI 已退出（信号 ${result.signal}）` : `CLI 已退出（${result.exitCode}）`);
+      connection = null;
+      start.disabled = false;
+    } else {
+      status('已连接');
+      if (result.more) delay = 0;
+    }
+  } catch (error) {
+    if (current === connection) status(error.message);
+    delay = 900;
+  } finally {
+    polling = false;
+    schedule(input ? 0 : delay);
+  }
+}
+
+terminal.onData(data => {
+  if (!connection || replaying) return;
+  input += data;
+  schedule();
+});
+
+new ResizeObserver(() => {
+  if (area.clientWidth > 40 && area.clientHeight > 32) {
+    fit.fit();
+    schedule();
+  }
+}).observe(area);
+new IntersectionObserver(([entry]) => {
+  visible = entry.isIntersecting;
+  schedule();
+}).observe(area);
+
+async function attach(launch) {
+  if (connecting || !project.value || !cli.value) return;
+  connecting = true;
+  start.disabled = project.disabled = cli.disabled = true;
+  connection = null;
+  input = '';
+  terminal.reset();
+  status('正在连接…');
+  try {
+    const result = await call('terminal_open', { access, project: project.value, cli: cli.value, start: launch, ...size() });
+    if (result.id) {
+      connection = { ...result, cursor: 0 };
+      status('已连接');
+      if (launch) terminal.focus();
+      schedule();
+    } else status('选择工作树和 CLI 后启动。');
+  } catch (error) { status(error.message); }
+  finally {
+    connecting = false;
+    project.disabled = cli.disabled = false;
+    start.disabled = Boolean(connection);
+  }
+}
+
+project.onchange = cli.onchange = () => void attach(false);
+start.onclick = () => void attach(true);
+
+request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'CLI 终端', version: '0.8.0' },
+  appCapabilities: { availableDisplayModes: ['inline'] } }).then(async () => {
+  post({ method: 'ui/notifications/initialized', params: {} });
+  const options = await call('terminal_options');
+  access = options.access;
+  for (const path of options.projects) {
+    const option = new Option(path.split('/').pop(), path);
+    option.title = path;
+    project.add(option);
+  }
+  for (const program of options.clis) {
+    const option = new Option(program.installed ? program.label : `${program.label}（未找到）`, program.id);
+    option.disabled = !program.installed;
+    cli.add(option);
+  }
+  if (!project.value) status('请先启用 Git 工作树。');
+  else if (!cli.value) status('未找到可用的本机 CLI。');
+  else await attach(false);
+}).catch(error => status(error.message));
+</script>
+</html>

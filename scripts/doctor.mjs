@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { dataDirectory } from './data-directory.mjs';
 
 export function executable(name, env = process.env) {
-  const configured = name === 'codex' && env.AGY_CODEX_PATH;
+  const configured = ['codex', 'claude', 'codebuddy'].includes(name) && env[`AGY_${name.toUpperCase()}_PATH`];
   const candidates = configured ? [configured] : (env.PATH ?? '')
     .split(delimiter).filter(isAbsolute).map(directory => join(directory, name));
   for (const candidate of candidates) {

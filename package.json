@@ -1,13 +1,21 @@
 {
   "name": "agy-orchestrator",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
+    "postinstall": "node scripts/prepare-pty.mjs",
     "install:local": "node scripts/install-local.mjs",
     "doctor": "node scripts/doctor.mjs",
     "test": "node --test",
     "package": "node scripts/package.mjs"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "node-pty": "1.1.0"
   }
 }
