@@ -63,7 +63,7 @@ function fixture(t, changes, { review } = {}) {
     if (review !== 'fail') authorizeApply(db, project, taskId, version);
   }
   return {
-    root, project, db, worktree, version, page,
+    root, project, db, worktree, version, page, tools, taskId,
     authorize: () => authorizeApply(db, project, taskId, version),
     indexUnchanged: () => assert.deepEqual(readFileSync(indexPath), index),
     apply: () => tools.apply_result.run({ project, taskId, version }),
@@ -162,4 +162,36 @@ test('a legacy verification without a diff version must be re-verified', t => {
   delete proof.diffVersion;
   context.db.prepare('UPDATE tasks SET verification = ? WHERE id = ?').run(JSON.stringify(proof), 'test-candidate');
   assert.throws(() => context.authorize(), /差异版本/);
+});
+
+test('a new review invalidates the previous local authorization', async t => {
+  const context = fixture(t, { 'note.txt': 'written\n' }, { review: null });
+  const row = () => context.db.prepare('SELECT * FROM tasks WHERE id = ?').get(context.taskId);
+  const record = (conclusion, issues) => recordSemanticReview(context.db, row(), {
+    diffVersion: context.page.version, verificationVersion: context.version, conclusion, issues,
+  });
+
+  record('pass', 'ok');
+  context.authorize();
+  record('fail', 'found a problem');
+  await assert.rejects(context.apply(), /先在本机授权/);
+  record('pass', 'ok again');
+  await assert.rejects(context.apply(), /先在本机授权/);
+  context.authorize();
+  assert.equal((await context.apply()).status, 'applied');
+});
+
+test('re-verification drops the previous local authorization', async t => {
+  const context = fixture(t, { 'note.txt': 'written\n' });
+  const checks = { 'note.txt': createHash('sha256').update('written\n').digest('hex') };
+  context.tools.verify_candidate.run({ project: context.project, taskId: context.taskId, checks });
+  await assert.rejects(context.apply(), /先在本机授权/);
+});
+
+test('concurrent applies consume one authorization at most once', async t => {
+  const context = fixture(t, { 'note.txt': 'written\n' });
+  const [first, second] = await Promise.all([context.apply(), context.apply()]);
+  assert.equal(first.integrationId, second.integrationId);
+  assert.equal(readFileSync(join(context.project, 'note.txt'), 'utf8'), 'written\n');
+  assert.equal(context.db.prepare('SELECT COUNT(*) AS count FROM integrations WHERE task_id = ?').get(context.taskId).count, 1);
 });

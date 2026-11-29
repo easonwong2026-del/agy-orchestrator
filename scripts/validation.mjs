@@ -165,11 +165,20 @@ export function recordSemanticReview(db, row, { diffVersion, verificationVersion
   if (verification.diffVersion && verification.diffVersion !== diffVersion) {
     throw new Error('核验绑定的差异版本与本次复核不一致。');
   }
-  db.prepare(`INSERT INTO semantic_reviews (task_id, project, workflow_id, candidate_id, diff_version,
-    candidate_version, verification_version, conclusion, issues, source, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'model_declared', ?)`)
-    .run(row.id, row.project, row.workflow_id ?? row.id, basename(dirname(row.run_directory)), diffVersion,
-      verification.candidateVersion ?? verification.version, verificationVersion, conclusion, issues.trim(), Date.now());
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`INSERT INTO semantic_reviews (task_id, project, workflow_id, candidate_id, diff_version,
+      candidate_version, verification_version, conclusion, issues, source, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'model_declared', ?)`)
+      .run(row.id, row.project, row.workflow_id ?? row.id, basename(dirname(row.run_directory)), diffVersion,
+        verification.candidateVersion ?? verification.version, verificationVersion, conclusion, issues.trim(), Date.now());
+    // A new review invalidates any earlier local authorization bound to the previous one.
+    db.prepare('UPDATE tasks SET apply_approval = NULL WHERE id = ?').run(row.id);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
   return { diffVersion, verificationVersion, conclusion, issues: issues.trim(),
     testsRun: verification.kind === 'managed_checks',
     review: semanticReviewView(latestSemanticReview(db, row.id, diffVersion)) };

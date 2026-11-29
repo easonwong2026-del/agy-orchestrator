@@ -296,6 +296,9 @@ process.stdin.on('end', () => {
     assert.equal(applied.status, 'applied');
     assert.equal(applied.final, 'not_reverified');
     assert.equal((await reopened.call('apply_result', apply)).integrationId, applied.integrationId);
+    const history = await reopened.call('get_result', { taskId: one.taskId, diff: true });
+    assert.equal(history.semanticReview.conclusion, 'pass');
+    assert.equal(history.semanticReview.current, false);
     assert.equal(readFileSync(original, 'utf8'), 'fixed\n');
     assert.equal(spawnSync('git', ['-C', project, 'show', ':fixture.txt'], { encoding: 'utf8' }).stdout, 'working\n');
     assert.deepEqual(readFileSync(join(project, '.git/index')), indexBefore);

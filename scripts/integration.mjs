@@ -103,6 +103,15 @@ function getFix(db, project, id) {
   return row;
 }
 
+function approvalOf(value) {
+  try {
+    const parsed = JSON.parse(value ?? '');
+    return parsed?.version && Number.isSafeInteger(parsed.reviewId) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function authorizeApply(db, project, taskId, version) {
   return atomic(db, () => {
     const row = getFix(db, project, taskId);
@@ -111,9 +120,10 @@ export function authorizeApply(db, project, taskId, version) {
     if ((row.requires_managed || registeredTest(db, project)) && proof.kind !== 'managed_checks') {
       throw new Error('此候选需要托管测试证据。');
     }
-    requireSemanticReview(db, row, proof);
-    db.prepare('UPDATE tasks SET apply_approval = ? WHERE id = ?').run(version, taskId);
-    return { project, taskId, version, authorization: 'local_operator' };
+    const review = requireSemanticReview(db, row, proof);
+    db.prepare('UPDATE tasks SET apply_approval = ? WHERE id = ?')
+      .run(JSON.stringify({ version, reviewId: review.id }), taskId);
+    return { project, taskId, version, semanticReviewId: review.id, authorization: 'local_operator' };
   });
 }
 
@@ -313,7 +323,8 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       const verification = { status: 'passed', kind: 'file_checks', version: plan.version,
         candidateVersion: plan.version, diffVersion: taskDiff(row).version, inputs,
         files: verifyFileExpectations(plan, checks) };
-      db.prepare('UPDATE tasks SET verification = ? WHERE id = ?').run(JSON.stringify(verification), taskId);
+      db.prepare('UPDATE tasks SET verification = ?, apply_approval = NULL WHERE id = ?')
+        .run(JSON.stringify(verification), taskId);
       recordEvent(db, taskId, 'candidate_verified');
       return verification;
     });
@@ -349,8 +360,10 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         }
         checkedDiff(db, row, verification.diffVersion);
       }
-      if (row.apply_approval !== version) throw new Error('请先在本机授权此候选版本回写。');
+      const approval = approvalOf(row.apply_approval);
+      if (!approval || approval.version !== version) throw new Error('请先在本机授权此候选版本回写。');
       const review = requireSemanticReview(db, row, verification);
+      if (review.id !== approval.reviewId) throw new Error('本机授权绑定的语义复核已变化，请重新授权。');
       const drift = workingDiff(row, plan, verification.inputs, strict);
       const directories = directoryPlan(project, plan.changes);
       let remaining = budget;

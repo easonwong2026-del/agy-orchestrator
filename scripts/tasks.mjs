@@ -300,8 +300,13 @@ export const taskTools = {
     if (!args.diff) return current;
     const page = taskDiff(row, { cursor: args.cursor, limit: args.limit, changesCursor: args.changesCursor, version: args.version });
     const reviewComplete = noteReviewPage(state(), row.id, page);
+    const stored = latestSemanticReview(state(), row.id, page.version);
+    const proof = row.verification ? JSON.parse(row.verification) : null;
+    const review = semanticReviewView(stored);
     return { ...current, ...page, reviewComplete,
-      semanticReview: semanticReviewView(latestSemanticReview(state(), row.id, page.version)) };
+      semanticReview: stored ? { ...review,
+        current: proof?.version === stored.verification_version && proof?.diffVersion === stored.diff_version
+          && stored.consumed === 0 } : review };
   }, ['project', 'taskId']),
   list_tasks: tool('Show recent tasks, including current active runs, for the selected Git worktree.',
     { project, limit: { type: 'number' } }, listTasks, ['project']),
