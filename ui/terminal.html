@@ -260,8 +260,10 @@ request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'CLI 
     project.add(option);
   }
   for (const program of options.clis) {
-    const option = new Option(program.installed ? program.label : `${program.label}（未找到）`, program.id);
-    option.disabled = !program.installed;
+    const option = new Option(program.supported
+      ? (program.installed ? program.label : `${program.label}（未找到）`)
+      : `${program.label}（尚未就绪）`, program.id);
+    option.disabled = !program.supported || !program.installed;
     cli.add(option);
   }
   if (!project.value) status('请先启用 Git 工作树。');

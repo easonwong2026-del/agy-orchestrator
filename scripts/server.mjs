@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { capabilities } from './doctor.mjs';
+import { backendInput } from './execution-plan.mjs';
 import { closeWorkers, dashboard, taskTools } from './tasks.mjs';
 import { closeTerminals, openTerminal, terminalTools } from './terminal.mjs';
 
@@ -16,9 +17,9 @@ const tools = {
   ...taskTools,
   ...terminalTools,
   open_terminal: {
-    description: 'Open the visible CLI terminal or dispatch an explicitly requested task to it. For dispatch include the active worktree path, goal, stable requestId, and the requested CLI (default codex).',
+    description: 'Open the visible CLI terminal or dispatch an explicitly requested task to it. For dispatch include the active worktree path, goal, stable requestId, and CLI only if explicitly specified.',
     inputSchema: { type: 'object', properties: {
-      project: { type: 'string' }, cli: { type: 'string', enum: ['codex', 'claude', 'codebuddy'] },
+      project: { type: 'string' }, cli: backendInput,
       goal: { type: 'string' }, requestId: { type: 'string' },
     }, additionalProperties: false },
     _meta: { ui: { resourceUri: terminal.uri }, 'com.google.antigravity/ui': {
@@ -62,7 +63,8 @@ async function dispatch(method, params = {}) {
       const props = inputSchema.properties ?? {};
       if (typeof args !== 'object' || Array.isArray(args)
           || Object.keys(args).some(key => !Object.hasOwn(props, key)
-            || (Array.isArray(args[key]) ? 'array' : typeof args[key]) !== props[key].type)
+            || (Array.isArray(args[key]) ? 'array' : typeof args[key]) !== props[key].type
+            || (props[key].enum && !props[key].enum.includes(args[key])))
           || inputSchema.required?.some(key => !Object.hasOwn(args, key))) {
         throw new Error('工具参数与输入定义不符。');
       }

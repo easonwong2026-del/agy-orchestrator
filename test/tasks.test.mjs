@@ -71,6 +71,11 @@ process.stdin.on('end', () => {
   delete env.PLUGIN_DATA;
   delete env.AGY_CODEX_REVIEW_VERIFIED;
   const servers = [];
+  function configure(...args) {
+    const result = spawnSync(process.execPath, [script('configure'), ...args], { env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
   function connect() {
     const child = spawn(process.execPath, [script('server')], { env, stdio: ['pipe', 'pipe', 'inherit'] });
     servers.push(child);
@@ -113,8 +118,13 @@ process.stdin.on('end', () => {
     assert.equal((await connection.call('start_task', request)).isError, true);
     assert.equal(spawnSync(process.execPath, [script('configure'), 'confirm-review', project, codex], { env }).status, 0);
     assert.equal((await connection.call('get_settings')).enabled, true);
+    configure('set-default', 'codex', project);
     const first = await connection.call('start_task', request);
     assert.equal(first.state, 'preparing');
+    assert.deepEqual(first.executionPlan, {
+      backend: 'codex', source: 'project', configurationScope: 'project', configurationRevision: 1,
+      mode: 'review', requestedBackend: null, authorization: { source: 'project_confirmation', revision: first.settingsVersion },
+    });
     assert.equal((await connection.call('start_task', request)).taskId, first.taskId);
     assert.equal((await connection.call('start_task', { ...request, goal: 'different goal' })).isError, true);
     assert.equal((await connection.call('start_task', { ...request, workspace: 'candidate' })).isError, true);
@@ -150,9 +160,19 @@ process.stdin.on('end', () => {
 
     const pending = await connection.call('start_task', { requestId: 'request-03', goal: 'cancel this' });
     await waitFor(connection, pending.taskId, 'running');
+    const changedPreference = configure('set-default', 'claude', project);
+    assert.equal(changedPreference.version, pending.settingsVersion);
+    assert.equal(changedPreference.executionPlan.configurationRevision, 2);
+    assert.equal(changedPreference.fixEnabled, false);
+    const blockedBackend = await connection.call('start_task', { requestId: 'backend-blocked', goal: 'new task' });
+    assert.match(blockedBackend.content[0].text, /claude 尚未就绪/);
+    assert.equal((await connection.call('get_task', { taskId: pending.taskId })).state, 'running');
+    assert.deepEqual((await connection.call('start_task', request)).executionPlan, first.executionPlan);
+    assert.equal((await connection.call('start_task', { ...request, cli: 'codex' })).isError, true);
     assert.equal((await connection.call('cancel_task', { taskId: pending.taskId })).state, 'stopping');
     await waitFor(connection, pending.taskId, 'cancelled');
-    const disconnected = await connection.call('start_task', { requestId: 'request-04', goal: 'cancel this on disconnect' });
+    const disconnected = await connection.call('start_task', { requestId: 'request-04', goal: 'cancel this on disconnect', cli: 'codex' });
+    assert.equal(disconnected.executionPlan.source, 'request');
     await waitFor(connection, disconnected.taskId, 'running');
     const exit = once(connection.child, 'exit');
     connection.child.stdin.end();
@@ -161,25 +181,30 @@ process.stdin.on('end', () => {
     assert.equal((await reopened.call('get_task', { taskId: disconnected.taskId })).state, 'cancelled');
     assert.equal((await reopened.call('get_result', { taskId: first.taskId })).state, 'awaiting_review');
     assert.equal((await reopened.call('start_task', request)).taskId, first.taskId);
+    assert.equal((await reopened.call('get_settings')).executionPlan.backend, 'claude');
     assert.equal((await reopened.call('get_result', { taskId: isolated.taskId })).runDirectory, snapshot.runDirectory);
 
-    const another = await reopened.call('start_task', { requestId: 'request-07', goal: 'second session' });
+    const another = await reopened.call('start_task', { requestId: 'request-07', goal: 'second session', cli: 'codex' });
     assert.notEqual((await waitFor(reopened, another.taskId, 'awaiting_review')).evidence.sessionId, snapshot.evidence.sessionId);
     const resume = { taskId: isolated.taskId, requestId: 'request-08', goal: 'continue first session' };
     const otherProject = join(directory, 'other-project');
     assert.equal(spawnSync('git', ['init', otherProject]).status, 0);
     assert.equal((await reopened.call('resume_task', { ...resume, project: otherProject })).isError, true);
+    assert.match((await reopened.call('resume_task', { ...resume, cli: 'claude' })).content[0].text, /原任务的执行端/);
     const continuation = await reopened.call('resume_task', resume);
     const continued = await waitFor(reopened, continuation.taskId, 'awaiting_review');
     assert.equal(continued.evidence.resumedSessionId, snapshot.evidence.sessionId);
     assert.equal(continued.evidence.sessionId, snapshot.evidence.sessionId);
     assert.equal(continued.runDirectory, snapshot.runDirectory);
+    assert.equal(continued.executionPlan.source, 'goal');
+    assert.equal(continued.executionPlan.configurationRevision, snapshot.executionPlan.configurationRevision);
     assert.equal((await reopened.call('resume_task', resume)).taskId, continuation.taskId);
     assert.equal((await reopened.call('resume_task', { ...resume, requestId: 'request-09', mode: 'fix' })).isError, true);
     const mismatch = await reopened.call('resume_task', { ...resume, requestId: 'request-10', goal: 'wrong native id' });
     await waitFor(reopened, mismatch.taskId, 'blocked');
     assert.equal(spawnSync(process.execPath, [script('configure'), 'confirm-fix', project, codex], { env }).status, 0);
     assert.equal((await reopened.call('resume_task', { ...resume, requestId: 'request-11' })).isError, true);
+    configure('set-default', 'codex', project);
 
     async function fix(suffix, goal) {
       const review = await reopened.call('start_task', { requestId: `review-${suffix}`, workspace: 'candidate', goal: 'review isolated snapshot' });
@@ -270,6 +295,11 @@ process.stdin.on('end', () => {
     assert.equal(cancel.stopRequested, true);
     assert.equal(stopped.status, 'stopped');
     assert.equal(readFileSync(original, 'utf8'), 'second user baseline\n');
+
+    const revocation = await reopened.call('start_task', { requestId: 'revocation-01', goal: 'cancel this on disable' });
+    await waitFor(reopened, revocation.taskId, 'running');
+    assert.equal(configure('disable', project).enabled, false);
+    await waitFor(reopened, revocation.taskId, 'cancelled');
   } finally {
     await Promise.all(servers.map(async child => {
       if (child.exitCode !== null || child.signalCode !== null) return;

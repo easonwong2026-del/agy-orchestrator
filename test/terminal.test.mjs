@@ -54,6 +54,7 @@ process.stdin.on('data', input => {
   const { access } = options;
   const params = { access, project, cli: 'codex', cols: 80, rows: 24 };
   assert((await call('terminal_open', { ...params, access: 'invalid', start: true })).isError);
+  assert.match((await call('terminal_open', { ...params, cli: '', start: true })).content[0].text, /工具参数/);
   assert.deepEqual(await terminal('terminal_open', { ...params, start: false }), {});
   const { id } = await terminal('terminal_open', { ...params, start: true });
   let cursor = 0;
@@ -80,6 +81,13 @@ process.stdin.on('data', input => {
   await io({ input: '\x03' });
   await waitFor(() => observed.includes('KEY "\\u0003"'));
   const dispatch = async args => (await call('open_terminal', args)).structuredContent;
+  execFileSync(process.execPath, [script('configure'), 'set-default', 'codebuddy', project], { env, stdio: 'pipe' });
+  assert.match((await call('open_terminal', { project, goal: 'No fallback', requestId: 'blocked-001' })).content[0].text,
+    /codebuddy 尚未就绪/);
+  assert.match((await call('terminal_open', { ...params, cli: 'claude', start: true })).content[0].text, /claude 尚未就绪/);
+  assert.deepEqual((await call('set_session_pin', { project, cli: 'codex', expiresAt: Date.now() + 60000 })).structuredContent,
+    { ready: false, reason: 'host_session_unavailable' });
+  assert((await call('set_session_pin', { project, cli: 'codex', hostSession: 'fake' })).isError);
   const goal = 'Carry out SECOND_SMOKE\nThen return the result.';
   const job = { project, cli: 'codex', goal, requestId: 'queue-smoke-01' };
   assert.equal((await dispatch(job)).state, 'queued');
@@ -110,4 +118,9 @@ process.stdin.on('data', input => {
     await sleep(40);
   }
   assert.match(page.output, /ARGS \["--","[^"]*FIRST_SMOKE"\]/);
+  assert.equal((await dispatch({ ...job, requestId: 'revoke-queue-01' })).state, 'queued');
+  const queued = await terminal('terminal_io', { access, id: opened.id, cursor: page.cursor });
+  execFileSync(process.execPath, [script('configure'), 'disable', project], { env, stdio: 'pipe' });
+  const revoked = await call('terminal_pending', { access, id: opened.id, dispatchId: queued.pending.id, action: 'paste' });
+  assert.match(revoked.content[0].text, /项目授权已变化/);
 });

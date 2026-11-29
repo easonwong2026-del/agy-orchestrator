@@ -23,6 +23,12 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs enable /absolute/pr
 
 此前的隔离审核接口仍可读取已有的任务记录和操作候选。首次启用隔离审核须完成下文权限探针。将本机 App `capabilities` 结果中的 `dataDirectory` 用作 `PLUGIN_DATA`，再运行 `node scripts/configure.mjs confirm-review /absolute/project /absolute/codex`。
 
+### 执行偏好
+
+在设置了 `PLUGIN_DATA` 的本机终端，用 `node scripts/configure.mjs set-default codex` 设置全局默认。在命令末尾加工作树绝对路径可设置项目覆盖。用 `plan [项目路径]` 查看生效来源、版本和就绪状态，用 `reset-default [项目路径]` 清除对应范围的设置。对话中如需临时指定，在派活请求里明确所选 CLI 即可。
+
+M1 的运行端为 Codex。可以提前保存 Claude Code 或 CodeBuddy，派活时会报告该执行端尚未就绪。保存偏好与启用项目、确认只读和确认候选修复分别生效。隔离审核任务保留登记时的方案，续聊沿用原会话。Session Pin 需要宿主提供可验证的会话身份，当前 MCP 接口会报告未就绪。
+
 ## 用临时项目验收
 
 先在一个临时 Git 项目里验证。需要 Antigravity 桌面 App、已登录的 Codex CLI、Git，以及 Node.js 22.13 或更新版本。安装和 MCP 预检不会发起 Codex 模型请求。第 3 步的权限探针和第 4 步的实际任务会使用 Codex 额度。
