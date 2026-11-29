@@ -22,9 +22,12 @@ export function claimControl(db, { project, kind, ref, owner, candidate = null, 
   const action = () => {
     const current = inspectControl(db, project);
     if (current) return { claimed: false, current };
+    // A monotonic per-worktree version means a stale holder cannot release a newer claim.
+    const { version } = db.prepare(`INSERT INTO control_versions (scope, version) VALUES (?, 1)
+      ON CONFLICT(scope) DO UPDATE SET version = version + 1 RETURNING version`).get(scopeOf(project));
     db.prepare(`INSERT INTO control (scope, project, candidate, kind, ref, owner, version, state, acquired_at, heartbeat_at)
-      VALUES (?, ?, ?, ?, ?, ?, 1, 'held', ?, ?)`)
-      .run(scopeOf(project), project, candidate, kind, ref, String(owner), at, at);
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'held', ?, ?)`)
+      .run(scopeOf(project), project, candidate, kind, ref, String(owner), version, at, at);
     return { claimed: true, record: inspectControl(db, project) };
   };
   return inTransaction ? action() : run(db, action);

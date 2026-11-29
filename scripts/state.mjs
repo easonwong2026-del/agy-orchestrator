@@ -211,6 +211,12 @@ export function openState() {
         PRAGMA user_version = 13;
       `);
     }
+    if (user_version < 14) {
+      db.exec(`
+        CREATE TABLE control_versions (scope TEXT PRIMARY KEY, version INTEGER NOT NULL);
+        PRAGMA user_version = 14;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');

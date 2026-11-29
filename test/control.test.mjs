@@ -36,7 +36,10 @@ test('control is exclusive, versioned and only the holder can release', t => {
   assert.equal(inspectControl(db, '/fixture/project').owner, 'owner-a');
   assert.equal(releaseControl(db, { project: '/fixture/project', ref: 'ref-1', version: 1 }), true);
   assert.equal(inspectControl(db, '/fixture/project'), null);
-  assert.equal(claim(db, 'owner-b').claimed, true);
+  const second = claim(db, 'owner-b');
+  assert.equal(second.claimed, true);
+  assert.equal(second.record.version, 2);
+  assert.equal(releaseControl(db, { project: '/fixture/project', ref: 'ref-1', version: 1 }), false);
 });
 
 test('an unknown owner keeps the claim and blocks new work', t => {
@@ -45,7 +48,7 @@ test('an unknown owner keeps the claim and blocks new work', t => {
   assert.equal(retainControl(db, { project: '/fixture/project', ref: 'ref-unknown', version: held.record.version }), true);
   assert.equal(inspectControl(db, '/fixture/project').state, 'unknown');
   assert.equal(claim(db, 'owner-b').claimed, false);
-  assert.equal(releaseControl(db, { project: '/fixture/project', ref: 'ref-unknown', version: 1 }), true);
+  assert.equal(releaseControl(db, { project: '/fixture/project', ref: 'ref-unknown', version: held.record.version }), true);
 });
 
 test('two separate processes claim one worktree and only one wins', async t => {
