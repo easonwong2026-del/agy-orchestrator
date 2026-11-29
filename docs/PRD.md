@@ -1,16 +1,16 @@
 # AGY Orchestrator 产品需求文档
 
-> 版本：**1.2（完整整合版）**  
+> 版本：**1.3（复用优先与实施收口版）**  
 > 日期：**2026-11-29，北京时间**  
 > 产品：Antigravity 原生多 CLI 自动编排插件  
-> 代码核查基线：[`v0.9.0 / 61ee17c20f3beba73003923ca8b5ddbbfeec0841`](https://github.com/easonwong2026-del/agy-orchestrator/tree/61ee17c20f3beba73003923ca8b5ddbbfeec0841)  
+> 代码核查基线：[`main / b4c0b50`](https://github.com/easonwong2026-del/agy-orchestrator/tree/b4c0b504cfc54c532afbe03e7ec9e6f51bfb1896)；[PR #2 / c927707](https://github.com/easonwong2026-del/agy-orchestrator/pull/2) 为待验收实现，尚未合并。历史 v0.9.0 基线仍保留用于追溯。
 > 文档状态：产品与架构基线；**不代表 M1 或目标 Mac 验收已通过**。本次交付只更新文档。
 
 用户只与官方 Antigravity App 内的 Google 主模型讨论目标。主模型按用户保存的执行方案，调用本机 Codex、Claude Code 或 CodeBuddy Code，负责任务交接、结果读取、复核、范围内返修和授权回写。官方 CLI 的原生终端用于辅助操作和人工接管，日常任务不要求用户搬运提示词、按 Enter 提交每次委派或转述 CLI 结果。
 
-本文件将 V1.1、V1.2 评审收敛版和最终三项补充整合为可独立阅读的完整 PRD。**FR01–FR26 与 A01–A48 的编号和终态目标继续保留**；明确修订的展示形态与阶段安排以本版为准，其他要求不因前一份修订对照表省略而取消。未实现、未验证或受宿主限制均不能记作通过。M1、M2、M3 按各自适用范围独立交付，无需在首次可用前完成全部 48 项。
+本文件继承 V1.2 完整规格，并整合当前代码进度、复用优先原则与具体实施顺序。**FR01–FR26 与 A01–A48 的编号和终态目标继续保留**；明确修订的展示形态与阶段安排以本版为准，其他要求不因前一份修订对照表省略而取消。未实现、未验证或受宿主限制均不能记作通过。M1、M2、M3 按各自适用范围独立交付，无需在首次可用前完成全部 48 项。
 
-配套执行清单：[Phase 0 目标 Mac 能力探针](PHASE0.md)。当前版本的安装和已有记录见 [INSTALL.md](../INSTALL.md)、[README.md](../README.md)；其中已有功能说明不能代替本 PRD 的目标规格。
+配套文档：[Phase 0 目标 Mac 能力探针](PHASE0.md) · [现有能力与上游复用索引](REUSE.md) · [下一步推进清单](NEXT.md)。三个配套文件分别负责环境证据、源码位置与施工计划；产品契约以本 PRD 为准。当前版本的安装和已有记录见 [INSTALL.md](../INSTALL.md)、[README.md](../README.md)；其中已有功能说明不能代替本 PRD 的目标规格。
 
 ## 01. 产品定位与成功标准
 
@@ -138,6 +138,14 @@ flowchart TD
 `node-pty` 用于人工通道；默认编排不依赖屏幕解析。其加载失败只能禁用对应终端能力，不能使已验证的非交互编排服务整体无法启动。在实际 AGY 启动环境做 PTY 加载、固定输出、尺寸调整与退出探针，不只比对 Node 主版本。[R8]
 
 hc 是后续可选进程拥有者：**hc 托管 runner，runner 再以独立 pipes 调用官方 CLI**。hc 的 PTY 事件、屏幕快照和 attach 不能替代 CLI 原生事件或准确会话恢复。[R6]
+
+### 复用优先的工程约束
+
+**必须先核对官方 CLI/Git/Node 能力，再扩展本仓库已有实现，最后才适配上游小模块或自研。** 账号、模型设置、权限交互、准确会话、原生终态与进程接口尽可能直接调用官方能力，人工界面继续复用 node-pty/xterm；不为功能复用引入另一套完整客户端、账号层、事件平台或重复设置 UI。
+
+每份实现 PR 列明已用的官方接口、本仓库函数与上游固定 commit/文件/方法，区分直接复用、适配、设计参考及自研缺口；核对许可证、耦合、权限/错误语义和实际测试。详细清单见 [REUSE.md](REUSE.md)。上游没有满足本产品契约的能力时可保留少量专有实现；不要求强行复制源码或为了复用重写已验证的模块。
+
+当前 Codex 的 exec 结构化路径继续使用；app-server 只在确需其原生能力时验证后选择。Codex 的 turn diff、Orca 的 HEAD/index/working-tree 差异及 T3 checkpoint 各自有边界，不替代本项目独立的 B→W 与 C、候选占用、权限和回写检查。
 
 ## 06. 功能需求 FR01–FR26
 
@@ -510,7 +518,7 @@ A01、A45 在 V1.2 中验收原生插件、对话／文本设置及现有辅助�
 | M2 多 CLI 与交叉审查 | Claude、CodeBuddy 独立适配；角色与允许列表；最小候选占用／版本保护；依赖准备优化；宿主支持时实现 A48。 | 三端分别走默认编排与已承诺的人工能力；跨 CLI 审查正确候选且旧版本失效；未知发送不重放。宿主不支持 A48 可交付明确降级版。 |
 | M3 按需增强与终态记录收口 | 经验证的 hc 后台引擎、通知与复核操作体验，补全所需的三端和环境验收。 | 48 项有逐项处置与证据；可选能力未做记未实现，不支持记不支持，不从终态表删除；存在未实现或不支持项时，不宣称 48 项全通过。 |
 
-M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保护推迟到 M3。A48 能力探针在 Phase 0，完整自动复核／返修／回写验收在 M2；两者必须分开。
+M1 施工顺序：先验收 PR #2；再分别完成持久执行方案和默认结构化入口、真实托管验证及返修计数、新父目录回写恢复、终端派工持久化与统一占用，最后实机闭环。每步独立 PR 与证据，详细要求见 [NEXT.md](NEXT.md)。M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保护推迟到 M3。A48 能力探针在 Phase 0，完整自动复核／返修／回写验收在 M2；两者必须分开。
 
 ### 交付记录
 
@@ -520,23 +528,23 @@ M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保�
 
 ## 14. 当前代码基线与已知差距
 
-以下只描述 `61ee17c`；未来提交改变实现时更新本节和对应验收记录，不把目标规格改写为已实现。
+核查日 main 为 `b4c0b50`，PR #1 已合并文档；[PR #2](https://github.com/easonwong2026-del/agy-orchestrator/pull/2) HEAD `c927707` 仍开放，[对应 CI](https://github.com/easonwong2026-del/agy-orchestrator/actions/runs/46228955840) 成功，报告 16 项测试通过。以下区分已合并与候选分支证据。未重跑目标 Mac/AGY，不能推导整项验收通过。
 
 | 位置 | 已有实现／记录 | 尚需完成 |
 | --- | --- | --- |
-| [terminal.mjs](../scripts/terminal.mjs)、[终端 UI](../ui/terminal.html) | PTY 原生交互；新 Codex 可带首条目标，后续与其他端存在人工粘贴流程。 | 不作为默认自动派工替代；接入统一归属、持久派发／恢复／取消和控制权。 |
-| [tasks.mjs](../scripts/tasks.mjs)、[worker.mjs](../scripts/worker.mjs) | Codex 只读、准确续聊和隔离修复的受管路径。 | 按保存方案自动委派，与人工通道共用占用、预算和生命周期。 |
-| [state.mjs](../scripts/state.mjs)、[configure.mjs](../scripts/configure.mjs) | 现有 SQLite、项目启用和配置入口。 | 持久执行方案、会话 Pin、端与角色选择、对应能力与权限来源。 |
-| [baseline.mjs](../scripts/baseline.mjs)、[candidate.mjs](../scripts/candidate.mjs) | 固定 HEAD 加脏增量，隔离候选原型。 | 可重建 B 的实际差异服务、完整覆盖与容量边界，候选版本占用。 |
-| [integration.mjs](../scripts/integration.mjs) | file_checks、版本与漂移检查、回写／恢复。 | 托管测试证据；新增父目录；严格模式的完整重建重验，未实现时保留准确受阻。 |
-| [doctor.mjs](../scripts/doctor.mjs) | 路径、版本和参数探针；后台与唤醒未验证。 | 实际运行时 PTY 探针、能力分模式降级，目标环境行为记录。 |
-| [自动测试](../test)、[CI](../.github/workflows/ci.yml) | 临时 Git 仓库、模拟 CLI、真实 PTY fixture 及打包检查。 | 不替代三端真实登录、权限、轮次、宿主唤醒和退出行为验收。 |
+| [state.mjs](../scripts/state.mjs)、[configure.mjs](../scripts/configure.mjs) | SQLite、按项目启用、路径/权限配置、revision，settings 固定 backend=codex。 | 全局/项目/单次方案、来源与任务快照；可靠宿主身份前 Pin 未就绪。 |
+| [tasks.mjs](../scripts/tasks.mjs)、[worker.mjs](../scripts/worker.mjs)、[codex-review.mjs](../scripts/codex-review.mjs) | 直接使用官方 exec、准确 resume、独立 pipes、沙箱/候选权限探针、受管隔离任务、进程组清理和原生事件。 | 复用已有路径，接持久方案与默认入口；补真实命令证据、返修预算和生命周期分支；权限与清理实测。 |
+| [rules](../rules/orchestrator.md)、[Skill](../skills/bridge/SKILL.md) | 默认显式委派调用 open_terminal，隔离路径另行调用。 | Google 普通工程目标按已选方案调用结构化 taskTools；保留人工终端作为辅助。 |
+| [baseline.mjs](../scripts/baseline.mjs)、[candidate.mjs](../scripts/candidate.mjs) | 固定 HEAD、脏增量与隔离候选；main 的基线未保存原脏字节。 | PR #2 [真实脏内容落盘](https://github.com/easonwong2026-del/agy-orchestrator/blob/c9277077f6fefe8511478a0c78d303053ba3eda9/scripts/candidate.mjs)，[diff.mjs](https://github.com/easonwong2026-del/agy-orchestrator/blob/c9277077f6fefe8511478a0c78d303053ba3eda9/scripts/diff.mjs) 直接使用 Git 比较、按 version/UTF-8 字节分页、错误分层和文件模式；待 PR 验收与实机。版本需保证整个可拼接字节流一致，截断元数据/缺口可定位、必要文件可读仍按 FR05/A12 验收。 |
+| [integration.mjs](../scripts/integration.mjs) | file_checks、版本与漂移、回写／恢复。 | 托管 commandChecks、目录归属和恢复、严格模式真实重验；保留用户 index。 |
+| [terminal.mjs](../scripts/terminal.mjs)、[终端 UI](../ui/terminal.html) | node-pty 与 xterm，官方原生交互；首条 Codex 可直接启动，后续/其他端可能需人工粘贴。 | 统一任务、占用、回执、取消及接管；不作为默认自动委派。 |
+| [doctor.mjs](../scripts/doctor.mjs)、[测试](../test)、[CI](../.github/workflows/ci.yml) | 安装、能力参数检查、fixture、打包；历史局部真机记录。 | Phase 0 真实唤醒、CLI 权限/配置/续聊、hc 冷启动及 PTY；按验收分支记证据。 |
 
-[基线 README 的验收记录](https://github.com/easonwong2026-del/agy-orchestrator/blob/61ee17c20f3beba73003923ca8b5ddbbfeec0841/README.md)包含 macOS arm64、AGY 2.36.0、Codex 0.171.0-alpha.13.2 的局部真机描述。它们作为带版本范围的历史记录保留，本次文档整合未重新执行目标 Mac 验收。基线仍为 **M1 开发中**，不能从局部终端和回写成功推导默认流程已完成。
+详细函数与上游源码映射见 [REUSE.md](REUSE.md)，各 PR 的边界见 [NEXT.md](NEXT.md)。历史局部实机记录见 [v0.9.0 README](https://github.com/easonwong2026-del/agy-orchestrator/blob/61ee17c20f3beba73003923ca8b5ddbbfeec0841/README.md)。整体仍为 M1 开发中。
 
 ## 15. 参考仓库方法与采用边界
 
-参考用于理解方法，实际实现优先复用本仓库现有模块。复制代码前核对对应许可证并保留所需声明；不引入完整桌面壳或账号层。
+[复用索引 REUSE.md](REUSE.md) 是本版新增的具体施工依据，记录已核查的 Codex 原生 JSONL/TurnDiffTracker、Orca getDiff/工作树安全/连接及 CodeBuddy 启动规格、T3 parseTurnDiffFilesFromNumstat/CheckpointStore/GitVcsDriver/EffectOutbox 和端适配器的固定文件、符号、许可证及采用边界。下表保留既有参考，不代表已接入。复制代码前核对对应许可证并保留所需声明；不引入完整桌面壳或账号层。
 
 | 参考 | 可借鉴的方法／位置 | 本项目采用边界 |
 | --- | --- | --- |
@@ -568,6 +576,7 @@ M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保�
 | --- | --- |
 | V1.1 完整 PRD | 保留 26 项功能需求、48 项验收、权限／基线／回写／取消与生命周期边界。 |
 | V1.2 评审收敛版 | 明确默认结构化编排与人工终端；保留 Pin；精简重复 UI；SQLite 意图与回执；六态展示；真实差异与测试；最小跨 CLI 占用；依赖与 PTY 探针；诚实描述 M1 现状。 |
+| V1.3 复用优先与当前代码收口 | 保持 FR01–FR26、A01–A48 和产品范围，新增复用顺序、固定源码与函数索引，更新 main/PR #2 的状态区别；下一步先做持久方案与默认结构化入口。 |
 | 最后三项补充 | 明确原规格与验收继承；A48 能力探针恢复到 Phase 0；人工接管写明先停 run、确认退出、同目录准确会话恢复、归还复核。 |
 
 本版作为后续实现的统一需求入口，旧分享链接和聊天中的中间方案仅作历史，不再各自形成另一套有效标准。后续变更在本文件注明版本、原因、受影响 FR/A 和阶段；实现进度用证据更新，不删除尚未完成的验收项，也不将“已在文档中规定”写成“已经验证”。
