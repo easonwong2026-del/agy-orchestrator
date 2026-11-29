@@ -301,9 +301,11 @@ async function run({ id, goal, codexPath, controlVersion = null }) {
     save(spec ? recordManagedResult(db, initial, spec, codexPath, final, evidence) : final, evidence);
   } finally {
     try {
-      const row = db.prepare('SELECT project, state FROM tasks WHERE id = ?').get(id);
+      const row = db.prepare('SELECT project, state, evidence, cli_pid FROM tasks WHERE id = ?').get(id);
       if (row && controlVersion) {
-        if (row.state === 'unknown') retainControl(db, { project: row.project, ref: id, version: controlVersion });
+        const evidence = row.evidence ? JSON.parse(row.evidence) : null;
+        const cleaned = !row.cli_pid || ['group_absent', 'zombies_only', 'no_child'].includes(evidence?.processCleanup);
+        if (row.state === 'unknown' || !cleaned) retainControl(db, { project: row.project, ref: id, version: controlVersion });
         else releaseControl(db, { project: row.project, ref: id, version: controlVersion });
       }
     } catch {

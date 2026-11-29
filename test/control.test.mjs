@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { claimControl, inspectControl, releaseControl, retainControl } from '../scripts/control.mjs';
+import { claimControl, inspectControl, manualRelease, releaseControl, retainControl } from '../scripts/control.mjs';
 import { openState } from '../scripts/state.mjs';
 
 function fixture(t) {
@@ -71,4 +71,29 @@ test('two separate processes claim one worktree and only one wins', async t => {
   const outcomes = await Promise.all([run(), run()]);
   assert.deepEqual(outcomes.sort(), ['lost', 'won']);
   assert.equal(inspectControl(db, '/fixture/project').kind, 'runner');
+});
+
+test('manual release refuses live processes and records an audited reason', t => {
+  const { db } = fixture(t);
+  const held = claim(db, 'owner-a', 'ref-live');
+  db.prepare("INSERT INTO projects (project, enabled, revision) VALUES ('/fixture/project', 1, 1)").run();
+  db.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state, runner_pid)
+    VALUES ('ref-live', '/fixture/project', 'request-live', 'digest', 'owner', 1, 'v', ?, 'running', ?)`)
+    .run(Date.now() + 60000, process.pid);
+  assert.throws(() => manualRelease(db, { project: '/fixture/project', ref: 'ref-live',
+    version: held.record.version, reason: 'operator check' }), /活动进程/);
+  assert.equal(inspectControl(db, '/fixture/project').ref, 'ref-live');
+
+  db.prepare("UPDATE tasks SET runner_pid = NULL WHERE id = 'ref-live'").run();
+  const released = manualRelease(db, { project: '/fixture/project', ref: 'ref-live',
+    version: held.record.version, reason: 'operator confirmed no process' });
+  assert.equal(released.released, true);
+  assert.equal(released.resolution, 'process_absent');
+  assert.equal(inspectControl(db, '/fixture/project'), null);
+  assert.equal(db.prepare('SELECT state FROM tasks WHERE id = ?').get('ref-live').state, 'interrupted');
+  const audit = db.prepare('SELECT reason, resolution FROM control_releases').get();
+  assert.equal(audit.reason, 'operator confirmed no process');
+  assert.equal(audit.resolution, 'process_absent');
+  assert.throws(() => manualRelease(db, { project: '/fixture/project', ref: 'ref-live',
+    version: held.record.version, reason: 'x' }), /没有占用/);
 });

@@ -217,6 +217,24 @@ export function openState() {
         PRAGMA user_version = 14;
       `);
     }
+    if (user_version < 15) {
+      db.exec(`
+        INSERT INTO control_versions (scope, version)
+          SELECT scope, version FROM control WHERE 1
+          ON CONFLICT(scope) DO UPDATE SET version = MAX(version, excluded.version);
+        CREATE TABLE control_releases (
+          id INTEGER PRIMARY KEY,
+          scope TEXT NOT NULL,
+          ref TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          resolution TEXT NOT NULL,
+          released_at INTEGER NOT NULL
+        );
+        PRAGMA user_version = 15;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
