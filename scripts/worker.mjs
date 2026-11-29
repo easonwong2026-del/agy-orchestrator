@@ -3,7 +3,7 @@ import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { prepareCandidate } from './candidate.mjs';
 import { candidateSandboxArgs, candidateWriteVerified, reviewArgs, reviewBinding, sessionIdPattern } from './codex-review.mjs';
 import { checkManagedCandidate, recordManagedResult } from './integration.mjs';
-import { markConfirmed, markMaybeSent } from './dispatch.mjs';
+import { claimSend, markConfirmed } from './dispatch.mjs';
 import { groupState, recordEvent } from './progress.mjs';
 import { gitOutput, openState } from './state.mjs';
 import { testArgv } from './validation.mjs';
@@ -65,6 +65,7 @@ async function run({ id, goal, codexPath }) {
     }
     await setImmediate();
     let child;
+    let launch = null;
     db.exec('BEGIN IMMEDIATE');
     try {
       const task = get.get(id);
@@ -92,19 +93,22 @@ async function run({ id, goal, codexPath }) {
             const args = spec ? candidateSandboxArgs(directory, testArgv(directory, spec.command), true)
               : reviewArgs(directory, task.session_target, task.mode);
             const pendingDispatch = db.prepare("SELECT id FROM dispatches WHERE task_id = ? AND channel = 'runner'").get(id);
-            if (pendingDispatch) markMaybeSent(db, pendingDispatch.id);
-            child = spawn(codexPath, args,
-              { cwd: directory, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+            if (pendingDispatch && !claimSend(db, pendingDispatch.id)) {
+              save('blocked', { stage: 'dispatch', detail: '派工发送资格已被其他调用领取。' });
+            } else {
+              launch = args;
+            }
           }
         }
       }
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
-      child?.kill('SIGTERM');
       throw error;
     }
-    if (!child) return;
+    // The maybe_sent transition is committed before the process starts.
+    if (!launch) return;
+    child = spawn(codexPath, launch, { cwd: directory, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     const evidence = {
       sessionId: null, nativeTerminal: null, executorSummary: null, stdoutBytes: 0, stderrBytes: 0,
       resumedSessionId: initial.session_target,
@@ -158,7 +162,9 @@ async function run({ id, goal, codexPath }) {
           evidence.sessionId = data.thread_id;
           try {
             const row = db.prepare("SELECT id FROM dispatches WHERE task_id = ? AND channel = 'runner'").get(id);
-            if (row) markConfirmed(db, row.id, data.thread_id);
+            if (row && (!initial.session_target || initial.session_target === data.thread_id)) {
+              markConfirmed(db, row.id, data.thread_id, { expectedSession: initial.session_target });
+            }
           } catch {
             recordEvent(db, id, 'dispatch_confirm_failed');
           }

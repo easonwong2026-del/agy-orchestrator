@@ -32,7 +32,7 @@ test('v6 data survives migration and execution preferences follow the real workt
   old.close();
   const db = openState();
   t.after(() => db.close());
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 11);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 12);
   const grants = settings(db, project);
   assert.equal(grants.version, 9);
   assert.equal(grants.fixEnabled, true);

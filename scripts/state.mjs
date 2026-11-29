@@ -191,6 +191,9 @@ export function openState() {
         PRAGMA user_version = 11;
       `);
     }
+    if (user_version < 12) {
+      db.exec('ALTER TABLE dispatches ADD COLUMN plan TEXT; PRAGMA user_version = 12;');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');

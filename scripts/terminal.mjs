@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node-pty';
-import { acknowledgeDispatch, createDispatch, digestOf, markDispatchState, markMaybeSent, setUiState } from './dispatch.mjs';
+import { acknowledgeDispatch, claimSend, createDispatch, digestOf, markDispatchState, markUnknown, planOf, setUiState } from './dispatch.mjs';
 import { executable } from './doctor.mjs';
 import { backendInput, requireCodex } from './execution-plan.mjs';
 import { openState, projectRoot } from './state.mjs';
@@ -98,16 +98,28 @@ export function openTerminal({ project: path, cli: requestedBackend, goal, reque
   const key = sessionKey(project, cli);
   let session = sessions.get(key);
   const initialPrompt = (!session || session.exitCode !== null) && !session?.pending.length;
+  const planSnapshot = { ...plan, mode: 'interactive', authorization: { source: 'project_enabled', revision: profile.version } };
   const { record, created } = createDispatch(state(), { project, backend: cli, requestId,
-    digest: digestOf(prompt), channel: 'terminal', owner: process.pid, uiState: initialPrompt ? 'started' : 'queued' });
+    digest: digestOf(prompt), channel: 'terminal', owner: process.pid,
+    uiState: initialPrompt ? 'started' : 'queued', plan: planSnapshot });
   if (!created) {
     return { project, cli, requestId, dispatchId: record.id, dispatchState: record.state,
-      state: record.ui_state ?? record.state, message: `该请求已登记为 ${record.state}，不会自动重发。` };
+      executionPlan: planOf(record) ?? undefined,
+      state: record.ui_state ?? record.state,
+      message: `该请求已登记为 ${record.state}，不会自动重发。没有可恢复的任务正文时请人工处理。` };
   }
   const text = `任务来自 Antigravity。\n\n${prompt}`;
   if (!session || session.exitCode !== null) {
-    if (initialPrompt) markMaybeSent(state(), record.id);
-    launch(project, cli, { cols: 100, rows: 32 }, initialPrompt ? text : undefined);
+    if (initialPrompt && !claimSend(state(), record.id)) {
+      return { project, cli, requestId, dispatchId: record.id, dispatchState: 'maybe_sent',
+        executionPlan: planSnapshot, state: 'started', message: '该请求已在其他调用中领取发送资格，未重复启动。' };
+    }
+    try {
+      launch(project, cli, { cols: 100, rows: 32 }, initialPrompt ? text : undefined);
+    } catch (error) {
+      markUnknown(state(), record.id);
+      throw error;
+    }
     session = sessions.get(key);
   }
   if (!initialPrompt && session.pending.length >= 8) throw new Error('该终端的待发送任务已满。');
@@ -158,13 +170,18 @@ function handlePending({ id, dispatchId, action, bracketed }) {
     if (!profile.enabled || profile.version !== next.result.executionPlan.authorization.revision) {
       throw new Error('项目授权已变化，请移除这项待提交任务后重新派发。');
     }
-    // Persist the possible side effect before touching the terminal.
-    markMaybeSent(state(), next.dispatchId);
+    // Only the claimant may write; a failed write leaves an uncertain dispatch behind.
+    if (!claimSend(state(), next.dispatchId)) throw new Error('该任务已领取发送资格，不能再次粘贴。');
     setUiState(state(), next.dispatchId, 'pasted');
-    // Bracketed paste keeps line breaks inside the editor. Without it, paste one line without Enter.
-    session.pty.write(bracketed
-      ? `\x1b[200~${next.text.replaceAll('\n', '\r')}\x1b[201~`
-      : next.text.replaceAll('\n', ' '));
+    try {
+      // Bracketed paste keeps line breaks inside the editor. Without it, paste one line without Enter.
+      session.pty.write(bracketed
+        ? `\x1b[200~${next.text.replaceAll('\n', '\r')}\x1b[201~`
+        : next.text.replaceAll('\n', ' '));
+    } catch (error) {
+      markUnknown(state(), next.dispatchId);
+      throw error;
+    }
   } else if (action === 'discard') {
     markDispatchState(state(), next.dispatchId, 'cancelled');
     setUiState(state(), next.dispatchId, 'discarded');

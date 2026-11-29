@@ -8,22 +8,24 @@ const pattern = /^[a-f0-9]{64}$/;
 
 export const digestOf = text => createHash('sha256').update(text).digest('hex');
 
-export function insertDispatch(db, { project, backend, requestId, digest, channel, taskId = null, owner, uiState = 'queued', at = Date.now() }) {
+export function insertDispatch(db, { project, backend, requestId, digest, channel, taskId = null, owner, uiState = 'queued', plan = null, at = Date.now() }) {
   if (!pattern.test(digest ?? '')) throw new Error('派工摘要无效。');
   if (!channels.includes(channel)) throw new Error('派工通道无效。');
   if (!/^[a-zA-Z0-9_-]{8,100}$/.test(requestId ?? '')) throw new Error('派工 requestId 无效。');
   const id = randomUUID();
-  db.prepare(`INSERT INTO dispatches (id, project, backend, channel, request_id, digest, task_id, state, owner, ui_state, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`)
-    .run(id, project, backend, channel, requestId, digest, taskId, String(owner), uiState, at, at);
+  db.prepare(`INSERT INTO dispatches (id, project, backend, channel, request_id, digest, task_id, state, owner, ui_state, plan, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`)
+    .run(id, project, backend, channel, requestId, digest, taskId, String(owner), uiState,
+      plan === null ? null : JSON.stringify(plan), at, at);
   return dispatch(db, id);
 }
 
 export function createDispatch(db, options) {
   db.exec('BEGIN IMMEDIATE');
   try {
-    const existing = db.prepare('SELECT * FROM dispatches WHERE channel = ? AND project = ? AND request_id = ?')
-      .get(options.channel, options.project, options.requestId);
+    // One request id per project: switching between terminal and runner must not bypass dedupe.
+    const existing = db.prepare('SELECT * FROM dispatches WHERE project = ? AND request_id = ?')
+      .get(options.project, options.requestId);
     if (existing) {
       if (existing.digest !== options.digest) throw new Error('此请求 ID 已用于不同的派工内容。');
       db.exec('COMMIT');
@@ -49,16 +51,23 @@ export function findDispatch(db, project, requestId, channel) {
     .get(project, requestId, channel) ?? null;
 }
 
-export function markMaybeSent(db, id, at = Date.now()) {
+// Only the caller that wins this transition may perform the external side effect.
+export function claimSend(db, id, at = Date.now()) {
   const changed = db.prepare("UPDATE dispatches SET state = 'maybe_sent', updated_at = ? WHERE id = ? AND state = 'queued'").run(at, id);
-  if (changed.changes) return dispatch(db, id);
-  const row = dispatch(db, id);
-  if (row.state === 'maybe_sent') return row;
-  throw new Error(`派工处于 ${row.state}，不能再标记为可能已发送。`);
+  return changed.changes ? dispatch(db, id) : null;
 }
 
-export function markConfirmed(db, id, sessionId, at = Date.now()) {
+export function markMaybeSent(db, id, at = Date.now()) {
+  const row = claimSend(db, id, at);
+  if (row) return row;
+  const current = dispatch(db, id);
+  if (current.state === 'maybe_sent') return current;
+  throw new Error(`派工处于 ${current.state}，不能再领取发送资格。`);
+}
+
+export function markConfirmed(db, id, sessionId, { expectedSession = null, at = Date.now() } = {}) {
   if (typeof sessionId !== 'string' || !sessionId) throw new Error('原生回执缺少会话标识。');
+  if (expectedSession && expectedSession !== sessionId) throw new Error('原生会话与任务绑定不一致。');
   const changed = db.prepare("UPDATE dispatches SET state = 'confirmed', session_id = ?, updated_at = ? WHERE id = ? AND state = 'maybe_sent'")
     .run(sessionId, at, id);
   if (changed.changes) return dispatch(db, id);
@@ -89,6 +98,15 @@ export function setUiState(db, id, uiState, at = Date.now()) {
 export function acknowledgeDispatch(db, id, at = Date.now()) {
   db.prepare('UPDATE dispatches SET operator_ack_at = ?, updated_at = ? WHERE id = ?').run(at, at, id);
   return dispatch(db, id);
+}
+
+export function planOf(row) {
+  if (!row?.plan) return null;
+  try { return JSON.parse(row.plan); } catch { return null; }
+}
+
+export function markUnknown(db, id, at = Date.now()) {
+  return markDispatchState(db, id, 'unknown', at);
 }
 
 export function openDispatches(db, project = null) {
