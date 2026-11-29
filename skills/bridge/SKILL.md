@@ -13,4 +13,6 @@ Report the tool's actual state. A started task can be watched and controlled in 
 
 For an explicitly requested separate isolated review or existing isolated task records, use the existing task tools. Use `resume_task` with the recorded task ID and a new request ID. Use `verify_candidate` and its returned version for an authorized `apply_result`. Report any drift or recovery state.
 
-A review counts as passed only when `get_result` returned `complete: true`, `changesTruncated: false`, every diff page reached `truncated: false`, and one unchanged `version` covered them all. Otherwise report the unread page, unavailable file or version change as unverified.
+`reviewComplete` records page coverage. Independently compare the candidate to the task requirements and report the semantic review separately from that coverage and from test or file evidence. Report stale versions and unavailable paths as unverified.
+
+When the project has a registered managed test, read both page streams to `reviewComplete: true`, perform the semantic review and call `verify_candidate` with `runTests: true`, the reviewed `diffVersion` and a stable `requestId`. Read the returned verification task for its actual exit, then read the candidate's `verification` for separate file and command evidence. Ask the user to authorize that exact version with the local operator command before calling `apply_result`. Leave the authorization command to the user.

@@ -29,6 +29,27 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs enable /absolute/pr
 
 M1 的运行端为 Codex。可以提前保存 Claude Code 或 CodeBuddy，派活时会报告该执行端尚未就绪。保存偏好与启用项目、确认只读和确认候选修复分别生效。隔离审核任务保留登记时的方案，续聊沿用原会话。Session Pin 需要宿主提供可验证的会话身份，当前 MCP 接口会报告未就绪。
 
+### 托管测试
+
+用本机的 `configure.mjs set-test` 登记项目的验证命令和相关输入。命令在候选工作树中以 argv 数组执行。请使用绝对路径指定可执行文件，测试代码与输入用相对于候选工作树的路径。
+
+```sh
+PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs set-test /absolute/project \
+  '{"argv":["/absolute/path/to/node","--test","test/smoke.test.mjs"],"inputs":["package-lock.json"]}'
+```
+
+1. 对修复候选调用 `get_result` 并传入 `diff: true`。读完同一版本的两套分页，直到 `reviewComplete: true`，再判断差异是否满足任务要求。
+2. 调用 `verify_candidate`，传入候选任务 ID、`runTests: true`、此次差异的 `diffVersion` 和用于重试的 `requestId`。可同时提供独立的文件检查。返回的任务 ID 用于查询测试进度或取消。
+3. 测试结束后查看候选任务的 `verification`，分别核对 `fileChecks` 和 `commandChecks`。如果测试修改了候选，先复核更新的差异并重新验证。分页记录只表示两套页已返回，语义审查需要独立判断。
+
+命令的绝对路径文件参数须加入 `externalInputs`，以绑定外部脚本及声明的依赖文件。运行时身份及声明输入参与验证版本。未声明的传递依赖仍需单独核对。用 `test-registration` 查看登记，用 `clear-test` 清除登记。已要求托管测试的候选保留该要求。
+
+人工复核后，从本机终端授权准确版本，再交给 `apply_result`。登记、授权和复核分别生效。
+
+```sh
+PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs authorize-apply /absolute/project TASK_ID VERIFICATION_VERSION
+```
+
 ## 用临时项目验收
 
 先在一个临时 Git 项目里验证。需要 Antigravity 桌面 App、已登录的 Codex CLI、Git，以及 Node.js 22.13 或更新版本。安装和 MCP 预检不会发起 Codex 模型请求。第 3 步的权限探针和第 4 步的实际任务会使用 Codex 额度。
@@ -148,7 +169,7 @@ PLUGIN_DATA="$AGY_PLUGIN_DATA" "$AGY_NODE_PATH" \
 
 1. 暂存 `fixture.txt` 的一版内容，再做一版未暂存编辑。用 `workspace: "candidate"` 启动只读任务，然后用 `resume_task` 和 `mode: "fix"` 明确授权把候选中的 `fixture.txt` 改为指定内容。检查 Codex 返回原会话 ID，主工作区未发生文件写入。
 2. 用修复任务 ID 调用 `verify_candidate`。单个文本文件可提供 `file: "fixture.txt"` 和 `expectedText: "AGY-VERIFIED\n"`。多个文件使用 `checks`，例如 `{"fixture.txt":"<预期 SHA-256>"}`，预期删除的路径用 `null`。按独立的预期内容计算哈希，例如 `printf 'AGY-VERIFIED\n' | shasum -a 256`。若验证依赖锁文件，使用 `inputs` 列出相对路径。
-3. 将 `verify_candidate` 返回的 `version` 交给 `apply_result`。无冲突时结果应为 `applied`，`git show :fixture.txt` 仍能读到原来的暂存内容，HEAD 不变。候选改动在已存在的目录内支持常规文件修改、新增和删除。
+3. 人工复核并用 `authorize-apply` 授权 `verify_candidate` 返回的 `version`，然后交给 `apply_result`。无冲突时结果应为 `applied`，`git show :fixture.txt` 仍能读到原来的暂存内容，HEAD 不变。候选改动在已存在的目录内支持常规文件修改、新增和删除。
 4. 分别制造同一文件改动、验证输入改动、候选核验后改动和无交集漂移。前三种应受阻；无交集漂移在默认模式下允许回写并返回 `not_reverified`，在 `strict: true` 时要求按当前主工作区重建候选和核验。中断后用 `recover_apply` 和返回的 `integrationId` 恢复未被再次修改的路径。
 
 当前验证门槛检查文件内容与声明的输入。重新构建严格模式候选、运行项目测试以及处理 `remaining` 里的外部改动由操作者分别确认。

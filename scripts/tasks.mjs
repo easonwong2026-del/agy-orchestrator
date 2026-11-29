@@ -8,6 +8,7 @@ import { activePlanSettings, backendInput, requireCodex, resolvePlan, reviewAuth
 import { integrationResult, integrationTools } from './integration.mjs';
 import { groupState, taskEvents } from './progress.mjs';
 import { gitOutput, openState, projectRoot, settings } from './state.mjs';
+import { noteReviewPage, registeredTest } from './validation.mjs';
 
 const active = "'preparing', 'running', 'stopping', 'unknown'";
 const worker = fileURLToPath(new URL('./worker.mjs', import.meta.url));
@@ -42,7 +43,9 @@ export function projectSettings(project) {
 
 function getSettings({ project: path }) {
   const profile = path === undefined ? undefined : projectSettings(projectRoot(path));
-  return { ...profile, ...activePlanSettings(state(), profile) };
+  const registration = profile && registeredTest(state(), profile.project);
+  return { ...profile, ...activePlanSettings(state(), profile),
+    ...(profile && { managedTest: { registered: Boolean(registration), revision: registration?.revision ?? null } }) };
 }
 
 function task(project, id) {
@@ -72,7 +75,7 @@ function view(row) {
     parentTaskId: row.parent_id, workflowId: row.workflow_id ?? row.id,
     workspace: row.workspace, runDirectory: row.run_directory, baselineHead: row.baseline_head,
     state: status,
-    outcome: row.state === 'awaiting_review' ? 'pending_host_review' : 'unconfirmed',
+    outcome: row.state === 'verified' ? 'command_checks_passed' : row.state === 'awaiting_review' ? 'pending_host_review' : 'unconfirmed',
     verification: row.verification ? JSON.parse(row.verification) : 'unverified', deadline: new Date(row.deadline).toISOString(),
     integration, stopRequested: row.stop === 1,
     settingsVersion: row.revision, codexVersion: row.codex_version,
@@ -149,7 +152,7 @@ function start({ project: path, requestId, goal, title, cli, workspace = 'source
           || reviewBinding(project, prior.run_directory, codex.path) !== prior.binding) {
         throw new Error('Codex 设置、配置或绑定的工作树发生变化，续聊受阻。');
       }
-      const { count } = database.prepare('SELECT COUNT(*) AS count FROM tasks WHERE workflow_id = ?').get(workflowId);
+      const { count } = database.prepare("SELECT COUNT(*) AS count FROM tasks WHERE workflow_id = ? AND mode <> 'verify'").get(workflowId);
       if (deadline <= Date.now() || count >= 8) throw new Error('原目标的时间或 CLI 运行次数预算已用尽。');
     }
     const running = database.prepare(`SELECT project FROM tasks WHERE state IN (${active})`).all();
@@ -157,20 +160,28 @@ function start({ project: path, requestId, goal, title, cli, workspace = 'source
     if (integration || running.length >= 2 || running.some(row => row.project === project)) {
       throw new Error('工作树已有活动或未知任务，或已达到两个并发任务的上限。');
     }
+    const requiresManaged = mode === 'fix' && (registeredTest(database, project)
+      || database.prepare('SELECT 1 FROM tasks WHERE project = ? AND run_directory = ? AND requires_managed = 1 LIMIT 1')
+        .get(project, parent.run_directory));
     database.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
-      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan, requires_managed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, project, requestId, digest, owner, profile.version, codex.version, deadline, workspace, parentTaskId,
         session, parent?.binding ?? null, parent?.run_directory ?? null, parent?.baseline_head ?? null, workflowId, workflowDeadline, mode,
-        title?.trim() || null, JSON.stringify(snapshot));
+        title?.trim() || null, JSON.stringify(snapshot), Number(Boolean(requiresManaged)));
     database.exec('COMMIT');
   } catch (error) {
     database.exec('ROLLBACK');
     throw error;
   }
+  launchWorker(id, codex.path, goal);
+  return view(task(project, id));
+}
+
+function launchWorker(id, codexPath, goal) {
   const markUnknown = () => {
     try {
-      database.prepare(`UPDATE tasks SET state = 'unknown'
+      state().prepare(`UPDATE tasks SET state = 'unknown'
         WHERE id = ? AND state IN ('preparing', 'running', 'stopping')`).run(id);
     } catch {
       console.error('无法记录 runner 退出状态。');
@@ -184,11 +195,10 @@ function start({ project: path, requestId, goal, title, cli, workspace = 'source
       workers.delete(process);
       markUnknown();
     });
-    process.send({ id, goal, codexPath: codex.path }, error => { if (error) markUnknown(); });
+    process.send({ id, goal, codexPath }, error => { if (error) markUnknown(); });
   } catch {
     markUnknown();
   }
-  return view(task(project, id));
 }
 
 function get({ project, taskId }) {
@@ -199,7 +209,7 @@ function get({ project, taskId }) {
 function cancel(args) {
   const current = get(args);
   state().prepare(`UPDATE tasks SET stop = 1, state = CASE WHEN state = 'unknown' THEN state ELSE 'stopping' END
-    WHERE id = ? AND state IN (${active})`).run(current.taskId);
+    WHERE (id = ? OR (parent_id = ? AND mode = 'verify')) AND state IN (${active})`).run(current.taskId, current.taskId);
   state().prepare(`UPDATE tasks SET stop = 1 WHERE id = ? AND state = 'awaiting_review' AND mode = 'fix'
     AND NOT EXISTS (SELECT 1 FROM integrations WHERE task_id = ? AND state = 'applied')`).run(current.taskId, current.taskId);
   return view(task(current.project, current.taskId));
@@ -254,7 +264,7 @@ function tool(description, properties, run, required = Object.keys(properties)) 
 }
 
 export const taskTools = {
-  ...integrationTools(state),
+  ...integrationTools(state, { owner, launchWorker, view }),
   get_settings: tool('Read global or active-worktree execution preferences, authorization and current readiness.', { project }, getSettings, []),
   set_session_pin: tool('Set or clear a temporary execution preference when the host provides verified conversation identity.', {
     project, cli: backendInput, expiresAt: { type: 'number', description: 'Unix epoch milliseconds. Omit cli to clear.' },
@@ -271,15 +281,16 @@ export const taskTools = {
   get_result: tool('Read execution evidence and, for an isolated candidate, the real B→W diff. '
     + 'The diff and the change list page independently: use cursor/nextCursor for the diff and changesCursor/changesNextCursor for the list, '
     + 'always with the same version, which is rejected once the candidate or its rendering changes. '
-    + 'Treat a review as passed only when complete is true, changesTruncated is false, and every page has been read.', {
+    + 'reviewComplete indicates page coverage only. Perform the semantic review independently.', {
     project, taskId, diff: { type: 'boolean' }, cursor: { type: 'number' }, limit: { type: 'number' },
     changesCursor: { type: 'number' }, version: { type: 'string' },
   }, args => {
     const project = projectRoot(args.project);
     const row = task(project, args.taskId);
     const current = view(row);
-    return args.diff ? { ...current, ...taskDiff({ ...row, project }, { cursor: args.cursor, limit: args.limit,
-      changesCursor: args.changesCursor, version: args.version }) } : current;
+    if (!args.diff) return current;
+    const page = taskDiff(row, { cursor: args.cursor, limit: args.limit, changesCursor: args.changesCursor, version: args.version });
+    return { ...current, ...page, reviewComplete: noteReviewPage(state(), row.id, page), semanticReview: 'unrecorded' };
   }, ['project', 'taskId']),
   list_tasks: tool('Show recent tasks, including current active runs, for the selected Git worktree.',
     { project, limit: { type: 'number' } }, listTasks, ['project']),

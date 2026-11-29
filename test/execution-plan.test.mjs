@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { endHostSession, resolvePlan, sessionPin, setSessionPin, taskPlan } from '../scripts/execution-plan.mjs';
 import { openState, settings } from '../scripts/state.mjs';
+import { noteReviewPage, reviewComplete } from '../scripts/validation.mjs';
 
 test('v6 data survives migration and execution preferences follow the real worktree', t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'agy-plan-')));
@@ -21,7 +22,9 @@ test('v6 data survives migration and execution preferences follow the real workt
   symlinkSync(project, alias);
 
   const old = openState();
-  old.exec('DROP TABLE execution_preferences; ALTER TABLE tasks DROP COLUMN execution_plan; PRAGMA user_version = 6');
+  old.exec(`DROP TABLE execution_preferences; DROP TABLE test_registrations; DROP TABLE candidate_reviews;
+    ALTER TABLE tasks DROP COLUMN execution_plan; ALTER TABLE tasks DROP COLUMN verification_spec;
+    ALTER TABLE tasks DROP COLUMN requires_managed; ALTER TABLE tasks DROP COLUMN apply_approval; PRAGMA user_version = 6`);
   old.prepare('INSERT INTO projects (project, enabled, revision, review_path, review_version, fix_enabled) VALUES (?, 1, 9, ?, ?, 1)')
     .run(project, '/fixture/codex', 'codex-cli fixture');
   old.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state, mode)
@@ -29,13 +32,24 @@ test('v6 data survives migration and execution preferences follow the real workt
   old.close();
   const db = openState();
   t.after(() => db.close());
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 9);
   const grants = settings(db, project);
   assert.equal(grants.version, 9);
   assert.equal(grants.fixEnabled, true);
   assert.deepEqual(grants.confirmedReview, { path: '/fixture/codex', version: 'codex-cli fixture' });
   const historical = db.prepare("SELECT * FROM tasks WHERE id = 'old'").get();
   assert.equal(historical.state, 'awaiting_review');
+  const first = { available: true, complete: true, version: 'v1', cursor: 0, nextCursor: 10, truncated: true,
+    changesCursor: 0, changesNextCursor: 1, changesTruncated: true };
+  assert.equal(noteReviewPage(db, 'old', first), false);
+  assert.equal(noteReviewPage(db, 'old', { ...first, cursor: 20, nextCursor: 30, truncated: false,
+    changesCursor: 2, changesNextCursor: 3, changesTruncated: false }), false);
+  assert.equal(noteReviewPage(db, 'old', { ...first, cursor: 10, nextCursor: 30, truncated: false,
+    changesCursor: undefined, changesNextCursor: undefined, changesTruncated: undefined }), false);
+  assert.equal(noteReviewPage(db, 'old', { ...first, complete: false, changesCursor: 1, changesNextCursor: 3,
+    changesTruncated: false }), false);
+  assert.equal(noteReviewPage(db, 'old', { ...first, changesCursor: 1, changesNextCursor: 3, changesTruncated: false }), true);
+  assert.equal(reviewComplete(db, 'old', 'v2'), false);
   assert.deepEqual(taskPlan(historical), {
     backend: 'codex', source: 'legacy', configurationRevision: null, configurationScope: null,
     mode: 'fix', authorization: { source: 'legacy', revision: 9 },
