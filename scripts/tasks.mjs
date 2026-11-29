@@ -2,6 +2,7 @@ import { fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { reviewBinding, sessionIdPattern } from './codex-review.mjs';
+import { taskDiff } from './diff.mjs';
 import { capabilities } from './doctor.mjs';
 import { integrationResult, integrationTools } from './integration.mjs';
 import { groupState, taskEvents } from './progress.mjs';
@@ -239,7 +240,19 @@ export const taskTools = {
     project, taskId, title, requestId: { type: 'string' }, goal: { type: 'string' }, mode: { type: 'string', enum: ['review', 'fix'] },
   }, ({ taskId: parentTaskId, ...args }) => start({ ...args, parentTaskId }), ['project', 'taskId', 'requestId', 'goal']),
   get_task: tool('Read task status and bounded evidence.', { project, taskId }, get),
-  get_result: tool('Read available execution evidence and verification status.', { project, taskId }, get),
+  get_result: tool('Read execution evidence and, for an isolated candidate, the real B→W diff. '
+    + 'The diff and the change list page independently: use cursor/nextCursor for the diff and changesCursor/changesNextCursor for the list, '
+    + 'always with the same version, which is rejected once the candidate or its rendering changes. '
+    + 'Treat a review as passed only when complete is true, changesTruncated is false, and every page has been read.', {
+    project, taskId, diff: { type: 'boolean' }, cursor: { type: 'number' }, limit: { type: 'number' },
+    changesCursor: { type: 'number' }, version: { type: 'string' },
+  }, args => {
+    const project = projectRoot(args.project);
+    const row = task(project, args.taskId);
+    const current = view(row);
+    return args.diff ? { ...current, ...taskDiff({ ...row, project }, { cursor: args.cursor, limit: args.limit,
+      changesCursor: args.changesCursor, version: args.version }) } : current;
+  }, ['project', 'taskId']),
   list_tasks: tool('Show recent tasks, including current active runs, for the selected Git worktree.',
     { project, limit: { type: 'number' } }, listTasks, ['project']),
   read_events: tool('Read a task timeline from the optional after cursor.', { project, taskId, after: { type: 'number' } }, args => {

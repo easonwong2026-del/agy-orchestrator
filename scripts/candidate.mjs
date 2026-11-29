@@ -96,8 +96,17 @@ export function prepareCandidate(project, checkActive = () => {}) {
         chmodSync(destination, entry.mode);
       }
     }
-    const entries = [...baseline.entries].map(([name, { kind, fingerprint, mode, index }]) =>
-      [name, { kind, fingerprint, mode, index: index.toString('base64') }]);
+    // Keep the original dirty content so a later B→W diff does not have to borrow HEAD content.
+    const blobDirectory = join(root, 'baseline');
+    mkdirSync(blobDirectory, { mode: 0o700 });
+    const stored = new Set();
+    const entries = [...baseline.entries].map(([name, { kind, fingerprint, mode, index, bytes }]) => {
+      if (bytes && !stored.has(fingerprint)) {
+        writeFileSync(join(blobDirectory, fingerprint), bytes, { flag: 'wx', mode: 0o600 });
+        stored.add(fingerprint);
+      }
+      return [name, { kind, fingerprint, mode, index: index.toString('base64'), ...(bytes && { blob: fingerprint }) }];
+    });
     writeFileSync(join(root, 'baseline.json'), JSON.stringify({ project: baseline.project, head: baseline.head,
       headName: baseline.headName, entries }), { flag: 'wx', mode: 0o600 });
     return { worktree, baseline };

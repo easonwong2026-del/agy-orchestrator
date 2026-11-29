@@ -194,6 +194,23 @@ process.stdin.on('end', () => {
     const indexBefore = readFileSync(join(project, '.git/index'));
     writeFileSync(original, 'unstaged user edit\n');
     const one = await fix('one', 'fix one file');
+    const diff = await reopened.call('get_result', { taskId: one.taskId, diff: true });
+    assert.equal(diff.available, true);
+    assert.match(diff.version, /^[a-f0-9]{64}$/);
+    assert.match(diff.diff, /-unstaged user edit/);
+    assert.match(diff.diff, /\+fixed/);
+    assert.equal(diff.complete, true);
+    assert.equal(diff.changesTruncated, false);
+    assert.equal(diff.changesNextCursor, 1);
+    assert.deepEqual((await reopened.call('get_result', { taskId: one.taskId, diff: true,
+      changesCursor: 0, version: diff.version })).changes.map(change => change.name), ['fixture.txt']);
+    assert.equal((await reopened.call('get_result', { taskId: one.taskId })).available, undefined);
+    assert.equal((await reopened.call('get_result', { taskId: one.taskId, diff: true,
+      cursor: diff.nextCursor, version: diff.version })).version, diff.version);
+    writeFileSync(join(one.runDirectory, 'fixture.txt'), 'changed during review\n');
+    assert.equal((await reopened.call('get_result', { taskId: one.taskId, diff: true,
+      cursor: diff.nextCursor, version: diff.version })).isError, true);
+    writeFileSync(join(one.runDirectory, 'fixture.txt'), 'fixed\n');
     const draft = { taskId: one.taskId, checks: { 'fixture.txt': hash('fixed\n') }, inputs: ['lock.txt'] };
     const passed = await reopened.call('verify_candidate', draft);
     assert.equal(passed.status, 'passed');
