@@ -66,7 +66,7 @@ function launch(project, cli, size, initialPrompt) {
   pty.onExit(({ exitCode, signal }) => {
     session.exitCode = exitCode;
     session.signal = signal ?? null;
-    if (session.control) releaseControl(state(), { project, ref: session.id, version: session.control });
+    if (session.control) releaseControl(state(), { project, ref: session.control.ref, version: session.control.version });
     session.control = null;
   });
   sessions.set(key, session);
@@ -123,10 +123,10 @@ export function openTerminal({ project: path, cli: requestedBackend, goal, reque
       return { project, cli, requestId, dispatchId: record.id, dispatchState: 'maybe_sent',
         executionPlan: planSnapshot, state: 'started', message: '该请求已在其他调用中领取发送资格，未重复启动。' };
     }
+    let control = null;
     if (initialPrompt) {
       try {
-        session ??= sessions.get(key);
-        if (!session.control) session.control = holdControl(project, session.id);
+        control = { ref: record.id, version: holdControl(project, record.id) };
       } catch (error) {
         markUnknown(state(), record.id);
         throw error;
@@ -136,9 +136,11 @@ export function openTerminal({ project: path, cli: requestedBackend, goal, reque
       launch(project, cli, { cols: 100, rows: 32 }, initialPrompt ? text : undefined);
     } catch (error) {
       markUnknown(state(), record.id);
+      if (control) releaseControl(state(), { project, ref: control.ref, version: control.version });
       throw error;
     }
     session = sessions.get(key);
+    if (control) session.control = control;
   }
   if (!initialPrompt && session.pending.length >= 8) throw new Error('该终端的待发送任务已满。');
   const dispatchState = initialPrompt ? 'maybe_sent' : 'queued';
@@ -190,7 +192,7 @@ function handlePending({ id, dispatchId, action, bracketed }) {
     }
     // Only the claimant may write; a failed write leaves an uncertain dispatch behind.
     if (!claimSend(state(), next.dispatchId)) throw new Error('该任务已领取发送资格，不能再次粘贴。');
-    if (!session.control) session.control = holdControl(session.project, session.id);
+    if (!session.control) session.control = { ref: next.dispatchId, version: holdControl(session.project, next.dispatchId) };
     setUiState(state(), next.dispatchId, 'pasted');
     try {
       // Bracketed paste keeps line breaks inside the editor. Without it, paste one line without Enter.

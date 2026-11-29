@@ -1,5 +1,6 @@
 import { capabilities } from './doctor.mjs';
 import { activePlanSettings, savePreference } from './execution-plan.mjs';
+import { inspectControl, releaseControl } from './control.mjs';
 import { authorizeApply } from './integration.mjs';
 import { openState, projectRoot, settings } from './state.mjs';
 import { registeredTest, saveTestRegistration } from './validation.mjs';
@@ -10,7 +11,9 @@ const setDefault = command === 'set-default';
 const planCommand = setDefault || ['reset-default', 'plan'].includes(command);
 const testCommand = ['set-test', 'clear-test', 'test-registration'].includes(command);
 const applyCommand = command === 'authorize-apply';
+const releaseCommand = command === 'release-control';
 if ((applyCommand ? (!first || !second || extra.length !== 1 || !/^[a-f0-9]{64}$/.test(extra[0])) : extra.length)
+    || (releaseCommand && (!first || !second || extra.length !== 1 || !/^\d+$/.test(extra[0])))
     || (confirm && (!first || !second))
     || (planCommand && (setDefault ? !first : second !== undefined))
     || (testCommand && (!first || (command === 'set-test' ? !second : second !== undefined)))
@@ -22,7 +25,8 @@ if ((applyCommand ? (!first || !second || extra.length !== 1 || !/^[a-f0-9]{64}$
     + '查询及清除：node scripts/configure.mjs plan|reset-default [/absolute/project]\n'
     + '验证命令：node scripts/configure.mjs set-test /absolute/project \'{"argv":["/absolute/executable"],"inputs":[]}\'\n'
     + '查询及清除：node scripts/configure.mjs test-registration|clear-test /absolute/project\n'
-    + '回写授权：node scripts/configure.mjs authorize-apply /absolute/project TASK_ID VERIFICATION_VERSION');
+    + '回写授权：node scripts/configure.mjs authorize-apply /absolute/project TASK_ID VERIFICATION_VERSION\n'
+    + '人工解除占用：node scripts/configure.mjs release-control /absolute/project REF VERSION');
   process.exit(2);
 }
 
@@ -59,7 +63,14 @@ try {
   const path = setDefault ? second : first;
   const project = path === undefined ? undefined : projectRoot(path);
   db = openState();
-  if (applyCommand) {
+  if (releaseCommand) {
+    const version = Number(extra[0]);
+    const before = inspectControl(db, project);
+    if (!before) throw new Error('该工作树没有占用记录。');
+    if (before.ref !== second || before.version !== version) throw new Error('占用引用或版本不匹配，拒绝解除。');
+    const released = releaseControl(db, { project, ref: second, version });
+    console.log(JSON.stringify({ project, released, released_record: before }, null, 2));
+  } else if (applyCommand) {
     console.log(JSON.stringify(authorizeApply(db, project, second, extra[0]), null, 2));
   } else if (testCommand) {
     const definition = command === 'set-test' ? JSON.parse(second) : null;
