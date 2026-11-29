@@ -15,6 +15,7 @@ test('terminal panel attaches to a real PTY, forwards input and resize, and obse
 process.stdin.setRawMode(true);
 process.stdin.setEncoding('utf8');
 process.stdout.write('READY ' + process.stdout.columns + 'x' + process.stdout.rows + '\\n');
+if (process.argv.length > 2) console.log('ARGS ' + JSON.stringify(process.argv.slice(2)));
 process.stdout.on('resize', () => console.log('SIZE ' + process.stdout.columns + 'x' + process.stdout.rows));
 process.stdin.on('data', input => {
   if (input === '\\x04') process.exit(7);
@@ -78,6 +79,35 @@ process.stdin.on('data', input => {
   await waitFor(() => observed.includes('SIZE 105x31') && observed.includes('KEY "中文😀"'));
   await io({ input: '\x03' });
   await waitFor(() => observed.includes('KEY "\\u0003"'));
+  const dispatch = async args => (await call('open_terminal', args)).structuredContent;
+  const goal = 'Carry out SECOND_SMOKE\nThen return the result.';
+  const job = { project, cli: 'codex', goal, requestId: 'queue-smoke-01' };
+  assert.equal((await dispatch(job)).state, 'queued');
+  assert.equal((await dispatch(job)).state, 'queued');
+  assert((await call('open_terminal', { ...job, goal: 'different' })).isError);
+  assert((await call('open_terminal', { ...job, requestId: 'queue-bad-01', goal: 'Hello\x1b[201~' })).isError);
+  const { pending } = await io();
+  assert.equal(pending.count, 1);
+  assert.match(pending.text, /SECOND_SMOKE/);
+  assert(!observed.includes('SECOND_SMOKE'));
+  const paste = { access, id, dispatchId: pending.id, action: 'paste', bracketed: true };
+  assert.deepEqual(await terminal('terminal_pending', paste), {});
+  assert((await call('terminal_pending', paste)).isError);
+  await waitFor(() => observed.includes('SECOND_SMOKE'));
+  assert.match(observed, /\\u001b\[200~[^]*SECOND_SMOKE\\rThen return the result\.\\u001b\[201~/);
+  assert.equal((await dispatch(job)).state, 'pasted');
   await io({ input: '\x04' });
   await waitFor(result => result.exitCode === 7);
+  const fresh = { ...job, requestId: 'new-smoke-01', goal: 'FIRST_SMOKE' };
+  assert.equal((await dispatch(fresh)).state, 'started');
+  const opened = await terminal('terminal_open', { ...params, start: false });
+  assert.notEqual(opened.id, id);
+  assert.equal((await dispatch(fresh)).state, 'started');
+  let page;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    page = await terminal('terminal_io', { access, id: opened.id, cursor: 0 });
+    if (page.output.includes('FIRST_SMOKE')) break;
+    await sleep(40);
+  }
+  assert.match(page.output, /ARGS \["--","[^"]*FIRST_SMOKE"\]/);
 });

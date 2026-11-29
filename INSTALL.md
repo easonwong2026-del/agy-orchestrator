@@ -15,12 +15,13 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs enable /absolute/pr
 1. 在 Antigravity 左侧插件菜单打开 **CLI 终端**，或在会话右侧点 **＋ → Plugins → CLI 终端**。选择工作树和已安装的 Codex、Claude Code 或 CodeBuddy，点击 **启动终端**。
 2. 在终端里输入只读请求，例如让 CLI 返回当前目录名。确认能看到实时响应，拖动面板时 CLI 界面会随窗口调整。可用 CLI 原生按键或命令中断、续聊、确认权限以及退出。
 3. 切到其他页面再打开 **CLI 终端**。应能看到上一条指令，并能在原会话中接着输入。插件 MCP 服务重启会结束其终端进程。需要恢复历史会话时，请用 CLI 自带的恢复功能。
+4. 在同一个 Antigravity 项目的对话里说「派给 Codex 在 CLI 终端里只读检查当前项目」。如果 Codex 尚未运行，面板应直接显示新启动的 CLI 和它收到的任务。如果终端已经运行，展开 **Antigravity 派活**，在 CLI 的提示词输入区就绪时粘贴并按 Enter，任务会用当前会话执行。Claude Code 和 CodeBuddy 也使用粘贴流程。
 
 交互终端在所选工作树直接启动 CLI，使用它自身的账号、配置和权限。插件在内存中保留最近的终端输出用于重连，CLI 自身的会话保存规则继续生效。
 
-### 自动只读任务
+### 隔离审核接口
 
-打开左侧 **AGY 任务**，可发起 Codex 只读任务、查看进度或停止活动任务。首次使用须完成下文权限探针。将本机 App `capabilities` 结果中的 `dataDirectory` 用作 `PLUGIN_DATA`，再运行 `node scripts/configure.mjs confirm-review /absolute/project /absolute/codex`。
+此前的隔离审核接口仍可读取已有的任务记录和操作候选。首次启用隔离审核须完成下文权限探针。将本机 App `capabilities` 结果中的 `dataDirectory` 用作 `PLUGIN_DATA`，再运行 `node scripts/configure.mjs confirm-review /absolute/project /absolute/codex`。
 
 ## 用临时项目验收
 

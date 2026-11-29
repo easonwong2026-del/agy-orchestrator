@@ -13,6 +13,10 @@ select, button { padding: 5px 8px; border: 1px solid #435067; border-radius: 5px
 button:enabled { cursor: pointer; }
 :disabled { opacity: .55; }
 #status { color: #b8c4d6; margin-left: auto; }
+#dispatch { background: #191f29; border-top: 1px solid #314055; padding: 8px 12px; }
+#dispatch summary { cursor: pointer; }
+#goal { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow: auto; }
+#dispatch p { margin: 8px 0; }
 #terminal { flex: 1; min-height: 0; overflow: hidden; padding: 8px 10px; }
 </style>
 <header>
@@ -21,6 +25,13 @@ button:enabled { cursor: pointer; }
   <button id="start" disabled>启动终端</button>
   <span id="status" role="status">正在连接插件…</span>
 </header>
+<details id="dispatch" hidden>
+  <summary id="queue-count"></summary>
+  <pre id="goal"></pre>
+  <p>在 CLI 的提示词输入区就绪后粘贴，检查内容，再按 Enter 提交。</p>
+  <button id="paste">粘贴到终端</button>
+  <button id="discard">移除</button>
+</details>
 <div id="terminal" aria-label="交互式终端"></div>
 <script>/* xterm.js */</script>
 <script>/* addon-fit.js */</script>
@@ -30,6 +41,9 @@ const project = byId('project');
 const cli = byId('cli');
 const start = byId('start');
 const area = byId('terminal');
+const dispatch = byId('dispatch');
+const paste = byId('paste');
+const discard = byId('discard');
 const status = value => { byId('status').textContent = value; };
 const terminal = new Terminal({
   theme: { background: '#10141b', foreground: '#dbe3ee' },
@@ -51,6 +65,9 @@ let input = '';
 let timer;
 let polling = false;
 let visible = true;
+let target;
+let queued;
+let handling = false;
 
 function post(message) {
   window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
@@ -68,6 +85,14 @@ function request(method, params) {
 window.addEventListener('message', event => {
   if (event.source !== window.parent || event.data?.jsonrpc !== '2.0') return;
   const response = event.data;
+  if (response.method === 'ui/notifications/tool-result') {
+    const result = response.params?.structuredContent;
+    if (result?.project && result?.cli) {
+      target = result;
+      selectTarget();
+    }
+    return;
+  }
   const reply = pending.get(response.id);
   if (!reply) return;
   pending.delete(response.id);
@@ -86,6 +111,53 @@ async function call(name, args = {}) {
 function size() {
   return { cols: terminal.cols, rows: terminal.rows };
 }
+
+function selectTarget() {
+  if (!target || !access || connecting) return;
+  const selection = target;
+  target = null;
+  if (![...project.options].some(option => option.value === selection.project)
+      || ![...cli.options].some(option => option.value === selection.cli && !option.disabled)) return;
+  if (connection && project.value === selection.project && cli.value === selection.cli) {
+    schedule();
+    return;
+  }
+  project.value = selection.project;
+  cli.value = selection.cli;
+  void attach(false);
+}
+
+function showPending(task, current) {
+  queued = task && { task, id: current.id };
+  dispatch.hidden = !task;
+  if (!task) { dispatch.open = false; return; }
+  byId('queue-count').textContent = `Antigravity 派活 · ${task.count} 项待提交`;
+  byId('goal').textContent = task.text;
+  paste.disabled = handling || current.exited;
+  discard.disabled = handling;
+}
+
+async function handlePending(action) {
+  if (!queued || handling) return;
+  const { task, id } = queued;
+  handling = paste.disabled = discard.disabled = true;
+  try {
+    await call('terminal_pending', { access, id, dispatchId: task.id, action,
+      bracketed: terminal.modes.bracketedPasteMode });
+    if (queued?.task.id === task.id) showPending();
+    if (action === 'paste') terminal.focus();
+  } catch (error) { status(error.message); }
+  finally {
+    handling = false;
+    if (queued) {
+      paste.disabled = !connection;
+      discard.disabled = false;
+    }
+    schedule();
+  }
+}
+paste.onclick = () => void handlePending('paste');
+discard.onclick = () => void handlePending('discard');
 
 function schedule(delay = 0) {
   clearTimeout(timer);
@@ -112,6 +184,8 @@ async function poll() {
     }
     if (current !== connection) return;
     current.cursor = result.cursor;
+    current.exited = result.exitCode !== null;
+    showPending(result.pending, current);
     if (result.exitCode !== null && !result.more) {
       status(result.signal ? `CLI 已退出（信号 ${result.signal}）` : `CLI 已退出（${result.exitCode}）`);
       connection = null;
@@ -152,6 +226,7 @@ async function attach(launch) {
   start.disabled = project.disabled = cli.disabled = true;
   connection = null;
   input = '';
+  showPending();
   terminal.reset();
   status('正在连接…');
   try {
@@ -167,13 +242,14 @@ async function attach(launch) {
     connecting = false;
     project.disabled = cli.disabled = false;
     start.disabled = Boolean(connection);
+    selectTarget();
   }
 }
 
 project.onchange = cli.onchange = () => void attach(false);
 start.onclick = () => void attach(true);
 
-request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'CLI 终端', version: '0.8.0' },
+request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'CLI 终端', version: '0.9.0' },
   appCapabilities: { availableDisplayModes: ['inline'] } }).then(async () => {
   post({ method: 'ui/notifications/initialized', params: {} });
   const options = await call('terminal_options');
@@ -190,6 +266,7 @@ request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'CLI 
   }
   if (!project.value) status('请先启用 Git 工作树。');
   else if (!cli.value) status('未找到可用的本机 CLI。');
+  else if (target) selectTarget();
   else await attach(false);
 }).catch(error => status(error.message));
 </script>

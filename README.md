@@ -8,7 +8,7 @@
 
 在 Antigravity 左侧插件菜单打开 **CLI 终端**，选择已启用的 Git 工作树和已安装的 CLI，点击 **启动终端**。续聊、权限确认、修改、中断和退出都在 CLI 自己的界面操作。只要插件 MCP 服务保持运行，重新打开面板即可接回原来的终端。
 
-在已启用的 Antigravity 项目里说「让 Codex 只读检查当前项目，并打开任务面板」。也可以点击左侧的 **AGY 任务**，选择工作树，直接发起只读任务、查看进度与结果，或停止活动任务。没有面板的客户端可以用 `list_tasks` 和 `read_events`。历史任务与阶段记录保存在本机，面板重新打开后会重新加载。
+在已启用的 Antigravity 项目里说「派给 Codex 在 CLI 终端里只读检查当前项目」。派活会打开同一面板。新启动的 Codex 会直接收到任务。已有终端会显示待提交任务，在 CLI 的提示词输入区就绪后点击 **粘贴到终端**，检查内容并按 Enter。Claude Code 和 CodeBuddy 也使用面板里的粘贴流程。
 
 在 macOS 上运行 `npm ci` 和 `npm run install:local` 可将插件安装到 Antigravity 本机插件目录，并固定当前 Node 和已找到的 CLI 路径。启用按 Git 工作树生效。首次配置见 [安装与启用](INSTALL.md)。
 
@@ -29,7 +29,7 @@ npm run package
 
 如果已安装 Antigravity CLI，可以运行 `agy plugin validate --strict .`，然后运行 `agy plugin install .`。安装后在 Antigravity 中调用 `capabilities` 获取宿主环境的报告。插件配置格式见 [Google 官方构建文档](https://antigravity.google/docs/build-plugins)。
 
-## 只读任务预览
+## 隔离审核接口
 
 任务默认停用。运行 `node scripts/probe-review.mjs /absolute/codex` 在临时 Git 仓库验证 Codex 只读权限。确认目标宿主使用对应的 Codex 路径、版本和预期配置后，用目标宿主的 `PLUGIN_DATA` 启用指定 Git 工作树。
 

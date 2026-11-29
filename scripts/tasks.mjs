@@ -231,7 +231,7 @@ function tool(description, properties, run, required = Object.keys(properties)) 
 export const taskTools = {
   ...integrationTools(state),
   get_settings: tool('Read fixed Codex settings for the active Git worktree.', { project }, args => settings(state(), projectRoot(args.project))),
-  start_task: tool('Submit an authorized, read-only engineering review asynchronously.', {
+  start_task: tool('Run a legacy isolated read-only review when explicitly requested. For normal delegation use open_terminal.', {
     project, title, requestId: { type: 'string' }, goal: { type: 'string' },
     workspace: { type: 'string', enum: ['source', 'candidate'], description: 'Review the current worktree or a new isolated copy. Defaults to source.' },
   }, start, ['project', 'requestId', 'goal']),

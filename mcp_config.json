@@ -3,7 +3,7 @@
     "agy-orchestrator": {
       "command": "node",
       "args": ["${PLUGIN_ROOT}/scripts/server.mjs"],
-      "tools": { "open_terminal": { "eager": true }, "open_dashboard": { "eager": true }, "get_settings": { "eager": true } }
+      "tools": { "open_terminal": { "eager": true }, "get_settings": { "eager": true } }
     }
   }
 }

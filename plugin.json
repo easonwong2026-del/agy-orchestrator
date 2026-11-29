@@ -1,7 +1,7 @@
 {
   "name": "agy-orchestrator",
   "displayName": "AGY Orchestrator",
-  "description": "在 Antigravity 中直接操作本机 CLI 终端，也可委派工程任务。",
-  "version": "0.8.0",
-  "suggestedPrompts": ["打开 CLI 终端面板", "打开当前项目的 AGY 任务面板", "让 Codex 只读检查当前项目，并打开任务面板"]
+  "description": "在同一个 Antigravity 面板向本机 CLI 派活、查看输出和继续操作。",
+  "version": "0.9.0",
+  "suggestedPrompts": ["打开 CLI 终端面板", "派给 Codex 在 CLI 终端里只读检查当前项目"]
 }

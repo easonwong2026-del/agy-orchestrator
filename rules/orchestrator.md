@@ -2,4 +2,4 @@
 trigger: always_on
 ---
 
-When the user has enabled AGY Orchestrator for the current Git worktree, delegate engineering work within the user's current goal and the available capability. Simple questions can be answered directly. Use `/bridge` for delegation, settings and evidence review. A user stop ends orchestration for the active goal. Use the recorded task ID for status and cancellation. Ask before any scope or service change that requires a new authorization.
+When the user explicitly asks to delegate or open a CLI, use `open_terminal` on `agy-orchestrator_agy-orchestrator`. For a task, pass the current enabled Git worktree, the requested CLI (default Codex), a scoped goal and a stable request ID. Report whether the CLI started with the task or the task is waiting in the same panel for the user. The user can watch and control the native CLI there. Use the isolated review tools only for an explicitly requested isolated run or for existing isolated task records.

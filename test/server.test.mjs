@@ -12,7 +12,7 @@ test('MCP stdio lists tools and returns capabilities without mixing in CLI outpu
     { method: 'notifications/initialized' },
     { id: 2, method: 'tools/list' },
     { id: 3, method: 'tools/call', params: { name: 'capabilities', arguments: {} } },
-    { id: 4, method: 'resources/read', params: { uri: `ui://agy-orchestrator/${version}/tasks.html` } },
+    { id: 4, method: 'resources/list' },
     { id: 5, method: 'resources/read', params: { uri: `ui://agy-orchestrator/${version}/terminal.html` } },
   ];
   const server = fileURLToPath(new URL('../scripts/server.mjs', import.meta.url));
@@ -23,13 +23,13 @@ test('MCP stdio lists tools and returns capabilities without mixing in CLI outpu
   const [init, list, doctor, resource] = [1, 2, 3, 4].map(id => responses.get(id));
   assert.equal(init.result.protocolVersion, '2025-11-25');
   assert(list.result.tools.some(tool => tool.name === 'capabilities'));
-  const manifest = list.result.tools.find(tool => tool.name === 'open_dashboard');
-  assert.equal(manifest._meta.ui.resourceUri, resource.result.contents[0].uri);
-  assert.equal(resource.result.contents[0].mimeType, 'text/html;profile=mcp-app');
-  assert.doesNotThrow(() => new Script(resource.result.contents[0].text.match(/<script>([\s\S]+)<\/script>/)[1]));
+  const entries = list.result.tools.filter(tool => tool._meta?.['com.google.antigravity/ui']);
+  assert.deepEqual(entries.map(tool => tool.name), ['open_terminal']);
   const terminal = list.result.tools.find(tool => tool.name === 'open_terminal');
   const terminalResource = responses.get(5).result.contents[0];
+  assert.deepEqual(resource.result.resources.map(item => item.uri), [terminalResource.uri]);
   assert.equal(terminal._meta.ui.resourceUri, terminalResource.uri);
+  assert.equal(terminalResource.mimeType, 'text/html;profile=mcp-app');
   assert.deepEqual(list.result.tools.find(tool => tool.name === 'terminal_io')._meta.ui.visibility, ['app']);
   const scripts = [...terminalResource.text.matchAll(/<script>([\s\S]*?)<\/script>/g)];
   assert.equal(scripts.length, 3);
