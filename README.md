@@ -49,7 +49,11 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 
 `resume_task` 默认延续只读模式，复用准确的会话 ID 和目录。经项目确认且显式选择 `mode: "fix"` 时，修复限定在隔离候选。`verify_candidate` 绑定独立提供的文件 SHA-256 预期，`apply_result` 检查候选版本、主工作区漂移和暂存状态。`recover_apply` 按回写记录恢复可确认的文件。候选工作树目前保留给人工检查。
 
-候选任务的基线会一并保存任务开始时的原脏内容，`get_result` 传 `diff: true` 即可按完整行分页读取 **B→W 的实际差异**；差异从该基线起算，不把相对 HEAD 的全部脏修改当成本次任务改动。分页返回 `cursor`、`nextCursor`、`truncated`；某一文件缺少原内容时单独标 `diffAvailable: false` 并说明原因，不静默省略。
+候选任务的基线会一并保存任务开始时的原脏内容，`get_result` 传 `diff: true` 即可读取 **B→W 的实际差异**；差异从该基线起算，不把相对 HEAD 的全部脏修改当成本次任务改动。首页返回 `version`，续页必须带同一个 `version` 和上一页的 `nextCursor`；候选内容一旦变化，旧 `version` 会被直接拒绝，要求从 `cursor: 0` 重读，不会静默改读新版本。
+
+每页 diff 上限 32 KiB，按 UTF-8 字节并以序列化后的长度计量；超长行按字符边界分块，不会撑破单页。`changes` 只在首页返回且最多 8 KiB，超出时 `changesTruncated` 为真，另给 `changeCount` 与 `summary`。
+
+逐文件降级（`diffAvailable: false` 并给出原因，`complete: false`）：旧基线没有原内容、内容文件丢失或不可读、单文件超过 8 MiB、路径类型不支持、Git 未输出可解释的差异。整体拒绝（直接报错）：基线绑定不一致或清单损坏、内容指纹不符、内容引用非法或不是常规文件。差异由受控的 `git diff --no-index --no-ext-diff --no-textconv` 生成，退出码 1 表示存在差异，外部 diff、颜色与本地化不参与结果。
 
 `disable` 停止接收该工作树的新任务。归属未知或回写待恢复时会阻止新的相关任务。当前回写支持已存在目录内的常规文件。严格模式有漂移时受阻并要求重建候选，项目测试的执行及证据还需接入。
 
