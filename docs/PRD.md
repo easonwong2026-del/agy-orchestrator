@@ -3,7 +3,7 @@
 > 版本：**1.3（复用优先与实现对齐版）**  
 > 日期：**2026-11-29，北京时间**  
 > 产品：Antigravity 原生多 CLI 自动编排插件  
-> 代码核查基线：[`main / b4c0b504cfc54c532afbe03e7ec9e6f51bfb1896`](https://github.com/easonwong2026-del/agy-orchestrator/tree/b4c0b504cfc54c532afbe03e7ec9e6f51bfb1896)；PR #2（`c9277077f6fefe8511478a0c78d303053ba3eda9`）待验收，尚未合并  
+> 代码核查基线：[`main / 3728e05546d45db07cc6172971c103fba3b6d191`](https://github.com/easonwong2026-del/agy-orchestrator/tree/3728e05546d45db07cc6172971c103fba3b6d191)；PR #2（`a846e9d59e7c82a667b96a3c8068745484c25f77`）与 V1.3 文档已合并，产品基线冻结  
 > 文档状态：产品、架构与复用基线；**不代表 M1 或目标 Mac 验收已通过**。本版只更新文档，不改动实现。
 
 用户只与官方 Antigravity App 内的 Google 主模型讨论目标。主模型按用户保存的执行方案，调用本机 Codex、Claude Code 或 CodeBuddy Code，负责任务交接、结果读取、复核、范围内返修和授权回写。官方 CLI 的原生终端用于辅助操作和人工接管，日常任务不要求用户搬运提示词、按 Enter 提交每次委派或转述 CLI 结果。
@@ -522,7 +522,7 @@ M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保�
 
 ## 14. 当前代码基线与已知差距
 
-以下只描述 `main / b4c0b50`，另列 PR #2 待验收内容；未来提交改变实现时更新本节和对应验收记录，不把目标规格改写为已实现。
+以下只描述 `main / 3728e05`（含 PR #2）；未来提交改变实现时更新本节和对应验收记录，不把目标规格改写为已实现。
 
 | 位置 | 已有实现／记录 | 尚需完成 |
 | --- | --- | --- |
@@ -530,7 +530,7 @@ M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保�
 | [tasks.mjs](../scripts/tasks.mjs)、[worker.mjs](../scripts/worker.mjs) | Codex 只读、准确续聊和隔离修复的受管路径。 | 按保存方案自动委派，与人工通道共用占用、预算和生命周期。 |
 | [state.mjs](../scripts/state.mjs)、[configure.mjs](../scripts/configure.mjs) | 现有 SQLite、项目启用和配置入口。 | 持久执行方案、会话 Pin、端与角色选择、对应能力与权限来源。 |
 | [baseline.mjs](../scripts/baseline.mjs)、[candidate.mjs](../scripts/candidate.mjs) | 固定 HEAD 加脏增量，隔离候选原型；PR #2 另存原脏内容。 | 完整覆盖与容量边界，候选版本占用。 |
-| [diff.mjs](https://github.com/easonwong2026-del/agy-orchestrator/blob/a846e9d59e7c82a667b96a3c8068745484c25f77/scripts/diff.mjs)（PR #2，待验收） | 基于 `git diff --no-index` 的 B→W 差异、版本绑定，diff 与文件清单各自分页。 | 合并前确认差异版本与核验版本的关系；目标 Mac 未实机复核。 |
+| [diff.mjs](../scripts/diff.mjs)（已合并） | 基于 `git diff --no-index` 的 B→W 差异、版本绑定，diff 与文件清单各自分页。 | 程序级审查门禁（绑定 `diff.version`、分页覆盖与 `verification.version`）待 M1-02／M1-04；目标 Mac 未实机复核。 |
 | [integration.mjs](../scripts/integration.mjs) | file_checks、版本与漂移检查、回写／恢复。 | 托管测试证据；新增父目录；严格模式的完整重建重验，未实现时保留准确受阻。 |
 | [doctor.mjs](../scripts/doctor.mjs) | 路径、版本和参数探针；后台与唤醒未验证。 | 实际运行时 PTY 探针、能力分模式降级，目标环境行为记录。 |
 | [自动测试](../test)、[CI](../.github/workflows/ci.yml) | 临时 Git 仓库、模拟 CLI、真实 PTY fixture 及打包检查。 | 不替代三端真实登录、权限、轮次、宿主唤醒和退出行为验收。 |
@@ -574,7 +574,8 @@ M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保�
 | V1.1 完整 PRD | 保留 26 项功能需求、48 项验收、权限／基线／回写／取消与生命周期边界。 |
 | V1.2 评审收敛版 | 明确默认结构化编排与人工终端；保留 Pin；精简重复 UI；SQLite 意图与回执；六态展示；真实差异与测试；最小跨 CLI 占用；依赖与 PTY 探针；诚实描述 M1 现状。 |
 | 最后三项补充 | 明确原规格与验收继承；A48 能力探针恢复到 Phase 0；人工接管写明先停 run、确认退出、同目录准确会话恢复、归还复核。 |
-| V1.3 复用优先版 | 新增复用优先级与不重复开发清单（第 17 节）、本仓库模块地图与外部实现定位（第 18 节）、PR #2 待验收、Phase 0 前置、M1-01～M1-04 工作包与每个开发 PR 的复用说明模板（第 19 节）。FR01–FR26、A01–A48 的编号、场景与终态目标未改动。 |
+| V1.3 合并状态 | PR #2（`a846e9d`）与 V1.3 文档（`586bdcb`）已合并到 `main`；第 14、18、19 节按合并后基线与遗留门禁更新，FR／A 未改动。 |
+| V1.3 复用优先版 | 新增复用优先级与不重复开发清单（第 17 节）、本仓库模块地图与外部实现定位（第 18 节）、PR #2 合并状态、Phase 0 前置、M1-01～M1-04 工作包与每个开发 PR 的复用说明模板（第 19 节）。FR01–FR26、A01–A48 的编号、场景与终态目标未改动。 |
 
 本版作为后续实现的统一需求入口，旧分享链接和聊天中的中间方案仅作历史，不再各自形成另一套有效标准。后续变更在本文件注明版本、原因、受影响 FR/A 和阶段；实现进度用证据更新，不删除尚未完成的验收项，也不将“已在文档中规定”写成“已经验证”。
 
@@ -640,7 +641,7 @@ PR #2 用 `git diff --no-index` 生成差异，是正确的复用方向：没有
 | [codex-review.mjs](../scripts/codex-review.mjs) | 保留 Codex 官方调用及事件解析 |
 | [baseline.mjs](../scripts/baseline.mjs) | 复用脏工作区基线与路径检查 |
 | [candidate.mjs](../scripts/candidate.mjs) | 复用候选工作区和真实基线内容 |
-| [diff.mjs](https://github.com/easonwong2026-del/agy-orchestrator/blob/a846e9d59e7c82a667b96a3c8068745484c25f77/scripts/diff.mjs) | PR #2 新增的版本绑定、有界差异与文件清单分页，待合并；未合并期间按固定提交引用 |
+| [diff.mjs](../scripts/diff.mjs) | PR #2 已合并：版本绑定、有界差异与文件清单分页 |
 | [integration.mjs](../scripts/integration.mjs) | 扩展真实验证、新目录回写与恢复 |
 | [terminal.mjs](../scripts/terminal.mjs) | 复用原生 CLI 终端、接入统一任务归属 |
 | [doctor.mjs](../scripts/doctor.mjs) | 扩展 CLI 能力探针 |
@@ -671,13 +672,13 @@ Orca 最值得复用的是 CLI 适配与会话连接能力，不需要引入它�
 
 ## 19. 推进顺序与开发交付要求
 
-### 19.1 PR #2 待验收（真实基线差异）
+### 19.1 PR #2 已合并（真实基线差异）
 
 | 项目 | 状态 |
 | --- | --- |
 | 分支／HEAD | `feat/baseline-diff` / `a846e9d59e7c82a667b96a3c8068745484c25f77` |
 | 目标分支 | `main` / `b4c0b50` |
-| 状态 | OPEN，CI 通过，未合并 |
+| 状态 | 已合并（merge `81d014a8baa58804e16c3f42e71e09a63310be6c`），CI 通过 |
 
 接口约定：
 
@@ -687,9 +688,10 @@ Orca 最值得复用的是 CLI 适配与会话连接能力，不需要引入它�
 - 差异 `version` 是 B／W 的只读摘要；`verify_candidate` 的 `verification.version` 还包含验证输入与预期文件摘要，二者不能互换，也不能互相替代。
 - 自动编排层只有在 `complete: true`、`changesTruncated: false`、diff 读到 `truncated: false` 且 `version` 全程不变时，才可把该候选视为审查通过。
 
-合并前确认：
+合并后遗留：
 
-- README、`rules/orchestrator.md`、`skills/bridge/SKILL.md` 的表述与工具实际行为一致；CI 对应最终 HEAD。
+- 完整审查目前由 Skill 与 Rules 约束，`verify_candidate`／`apply_result` 尚未强制绑定完整差异审查记录；该程序级门禁纳入 M1-02 与 M1-04，门禁落地前不得启用无人值守自动回写。
+- 二进制差异可以为 `complete: true`，但这只表示字节差异可读，不代表内容经过语义审查；二进制仍需独立核验证据。
 - 未在目标 Mac 的 AGY 中实机复核前，不把 A12 差异分支记为通过。
 
 ### 19.2 Phase 0 前置（M1 实机验收之前）

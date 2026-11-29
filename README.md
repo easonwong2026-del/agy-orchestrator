@@ -64,7 +64,7 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 | 阶段 | 交付范围 | 状态 |
 | --- | --- | --- |
 | Phase 0 | Codex 权限和续聊、AGY 原生完成唤醒、hc launchd 保活 | 已验证 App MCP、首次只读、准确续聊及候选写入边界。唤醒和 hc 待验证 |
-| M1 | Codex 默认编排收口、持久方案与 Pin、统一两通道归属、真实验证与安全回写 | 开发中，已有核心组件与局部验证 |
+| M1 | Codex 默认编排收口、持久方案与 Pin、统一两通道归属、真实验证与安全回写 | 开发中；差异模块（PR #2）已合并，M1-01～M1-04 未开工 |
 | M2 | 多 CLI 适配、角色路由、跨 CLI 候选审查；宿主支持时接入原生完成唤醒 | 待开发；唤醒能力先在 Phase 0 探测 |
 | M3 | 可选 hc 后台、通知与复核体验、终态验收记录收口 | 按需推进；未实现或不支持不计通过 |
 
