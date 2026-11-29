@@ -160,12 +160,15 @@ function start({ project: path, requestId, goal, title, cli, workspace = 'source
     if (integration || running.length >= 2 || running.some(row => row.project === project)) {
       throw new Error('工作树已有活动或未知任务，或已达到两个并发任务的上限。');
     }
+    const requiresManaged = mode === 'fix' && (registeredTest(database, project)
+      || database.prepare('SELECT 1 FROM tasks WHERE project = ? AND run_directory = ? AND requires_managed = 1 LIMIT 1')
+        .get(project, parent.run_directory));
     database.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
       workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan, requires_managed)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, project, requestId, digest, owner, profile.version, codex.version, deadline, workspace, parentTaskId,
         session, parent?.binding ?? null, parent?.run_directory ?? null, parent?.baseline_head ?? null, workflowId, workflowDeadline, mode,
-        title?.trim() || null, JSON.stringify(snapshot), Number(mode === 'fix' && Boolean(registeredTest(database, project))));
+        title?.trim() || null, JSON.stringify(snapshot), Number(Boolean(requiresManaged)));
     database.exec('COMMIT');
   } catch (error) {
     database.exec('ROLLBACK');

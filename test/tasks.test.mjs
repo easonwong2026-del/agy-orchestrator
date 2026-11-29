@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { testEnvironment } from '../scripts/validation.mjs';
 
 const script = name => fileURLToPath(new URL(`../scripts/${name}.mjs`, import.meta.url));
 
@@ -330,6 +331,16 @@ process.stdin.on('end', () => {
     assert.match((await reopened.call('apply_result', { taskId: managed.taskId, version: fileOnly.version })).content[0].text, /托管测试证据/);
     assert.match(spawnSync(process.execPath, [script('configure'), 'authorize-apply', project, managed.taskId, fileOnly.version],
       { env, encoding: 'utf8' }).stderr, /托管测试证据/);
+    const sameCandidate = await reopened.call('resume_task', {
+      taskId: managed.taskId, requestId: 'same-managed-candidate', mode: 'fix', goal: 'fix one file',
+    });
+    await waitFor(reopened, sameCandidate.taskId, 'awaiting_review');
+    assert.equal(sameCandidate.runDirectory, managed.runDirectory);
+    const sameFileProof = await reopened.call('verify_candidate', {
+      taskId: sameCandidate.taskId, file: 'fixture.txt', expectedText: 'fixed\n',
+    });
+    assert.match((await reopened.call('apply_result', { taskId: sameCandidate.taskId, version: sameFileProof.version })).content[0].text,
+      /托管测试证据/);
     register('process.exit(7)');
     const failed = await reopened.call('verify_candidate', managedRequest);
     const failure = await waitFor(reopened, failed.taskId, 'blocked');
@@ -378,6 +389,11 @@ process.stdin.on('end', () => {
     const external = { argv: [process.execPath, externalScript], inputs: ['lock.txt'] };
     assert.match(spawnSync(process.execPath, [script('configure'), 'set-test', project, JSON.stringify(external)],
       { env, encoding: 'utf8' }).stderr, /externalInputs/);
+    const alias = join(managed.runDirectory, 'external-alias.cjs');
+    symlinkSync(externalScript, alias);
+    assert.throws(() => testEnvironment({ project, run_directory: managed.runDirectory }, codex,
+      { revision: 1, argv: [realpathSync(process.execPath), './external-alias.cjs'] }), /相对参数指向未登记/);
+    rmSync(alias);
     configure('set-test', project, JSON.stringify({ ...external, externalInputs: [externalScript] }));
     const recheck = await reopened.call('verify_candidate', { ...passing, requestId: 'test-managed-05' });
     await waitFor(reopened, recheck.taskId, 'verified');

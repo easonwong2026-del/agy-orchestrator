@@ -1,14 +1,17 @@
 import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { reviewBinding } from './codex-review.mjs';
 
 export const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+function pathArguments(argv) {
+  return argv.slice(1).map(arg => arg.startsWith('-') && arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : arg);
+}
+
 function declaredExternalInputs(command) {
   const paths = command.externalInputs ?? [];
-  const absoluteArgs = command.argv.slice(1).map(arg => arg.startsWith('-') && arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : arg);
-  if (absoluteArgs.some(arg => isAbsolute(arg) && !paths.includes(arg))) {
+  if (pathArguments(command.argv).some(arg => isAbsolute(arg) && !paths.includes(arg))) {
     throw new Error('绝对路径参数必须登记为 externalInputs，候选内文件请使用相对路径。');
   }
   return paths;
@@ -87,9 +90,26 @@ export function testArgv(directory, command) {
 export function testEnvironment(row, executable, command) {
   const file = command.argv[0];
   if (realpathSync(file) !== file) throw new Error('测试入口已指向其他文件。');
+  const external = declaredExternalInputs(command).map(externalFingerprint);
+  const externalArguments = [];
+  for (const arg of pathArguments(command.argv)) {
+    if (!arg || isAbsolute(arg) || arg.startsWith('-')) continue;
+    let target;
+    try {
+      target = realpathSync(resolve(row.run_directory, arg));
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes(error.code)) continue;
+      throw error;
+    }
+    const fromCandidate = relative(row.run_directory, target);
+    if (fromCandidate === '..' || fromCandidate.startsWith('../') || isAbsolute(fromCandidate)) {
+      if (!external.some(([, path]) => path === target)) throw new Error('相对参数指向未登记的候选外文件。');
+      externalArguments.push([arg, target]);
+    }
+  }
   return hash([reviewBinding(row.project, row.run_directory, executable), command.revision, testArgv(row.run_directory, command),
     fileIdentity(statSync(file, { bigint: true })), fileIdentity(statSync(executable, { bigint: true })),
-    declaredExternalInputs(command).map(externalFingerprint), process.version, process.arch]);
+    external, externalArguments, process.version, process.arch]);
 }
 
 export function noteReviewPage(db, taskId, page) {
