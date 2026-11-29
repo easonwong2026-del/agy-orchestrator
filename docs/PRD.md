@@ -1,14 +1,16 @@
 # AGY Orchestrator 产品需求文档
 
-> 版本：**1.2（完整整合版）**  
+> 版本：**1.3（复用优先与实现对齐版）**  
 > 日期：**2026-11-29，北京时间**  
 > 产品：Antigravity 原生多 CLI 自动编排插件  
-> 代码核查基线：[`v0.9.0 / 61ee17c20f3beba73003923ca8b5ddbbfeec0841`](https://github.com/easonwong2026-del/agy-orchestrator/tree/61ee17c20f3beba73003923ca8b5ddbbfeec0841)  
-> 文档状态：产品与架构基线；**不代表 M1 或目标 Mac 验收已通过**。本次交付只更新文档。
+> 代码核查基线：[`main / b4c0b504cfc54c532afbe03e7ec9e6f51bfb1896`](https://github.com/easonwong2026-del/agy-orchestrator/tree/b4c0b504cfc54c532afbe03e7ec9e6f51bfb1896)；PR #2（`c9277077f6fefe8511478a0c78d303053ba3eda9`）待验收，尚未合并  
+> 文档状态：产品、架构与复用基线；**不代表 M1 或目标 Mac 验收已通过**。本版只更新文档，不改动实现。
 
 用户只与官方 Antigravity App 内的 Google 主模型讨论目标。主模型按用户保存的执行方案，调用本机 Codex、Claude Code 或 CodeBuddy Code，负责任务交接、结果读取、复核、范围内返修和授权回写。官方 CLI 的原生终端用于辅助操作和人工接管，日常任务不要求用户搬运提示词、按 Enter 提交每次委派或转述 CLI 结果。
 
-本文件将 V1.1、V1.2 评审收敛版和最终三项补充整合为可独立阅读的完整 PRD。**FR01–FR26 与 A01–A48 的编号和终态目标继续保留**；明确修订的展示形态与阶段安排以本版为准，其他要求不因前一份修订对照表省略而取消。未实现、未验证或受宿主限制均不能记作通过。M1、M2、M3 按各自适用范围独立交付，无需在首次可用前完成全部 48 项。
+本文件将 V1.1、V1.2 评审收敛版和最终三项补充整合为可独立阅读的完整 PRD，V1.3 再并入复用优先原则、源码地图与推进顺序。**FR01–FR26 与 A01–A48 的编号、场景和终态目标全部保留**；V1.3 只新增实现约束与路线，不删减、不改写既有需求。未实现、未验证或受宿主限制均不能记作通过。M1、M2、M3 按各自适用范围独立交付，无需在首次可用前完成全部 48 项。
+
+V1.3 的核心变化是**不再重新设计软件**：官方 CLI 负责执行，成熟项目提供可复用实现，本插件集中做 Google 主模型的编排、任务归属、证据核验与安全交付。具体见第 17 节（复用优先）、第 18 节（源码地图与外部实现定位）、第 19 节（推进顺序与每个 PR 的复用说明模板）。
 
 配套执行清单：[Phase 0 目标 Mac 能力探针](PHASE0.md)。当前版本的安装和已有记录见 [INSTALL.md](../INSTALL.md)、[README.md](../README.md)；其中已有功能说明不能代替本 PRD 的目标规格。
 
@@ -520,14 +522,15 @@ M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保�
 
 ## 14. 当前代码基线与已知差距
 
-以下只描述 `61ee17c`；未来提交改变实现时更新本节和对应验收记录，不把目标规格改写为已实现。
+以下只描述 `main / b4c0b50`，另列 PR #2 待验收内容；未来提交改变实现时更新本节和对应验收记录，不把目标规格改写为已实现。
 
 | 位置 | 已有实现／记录 | 尚需完成 |
 | --- | --- | --- |
 | [terminal.mjs](../scripts/terminal.mjs)、[终端 UI](../ui/terminal.html) | PTY 原生交互；新 Codex 可带首条目标，后续与其他端存在人工粘贴流程。 | 不作为默认自动派工替代；接入统一归属、持久派发／恢复／取消和控制权。 |
 | [tasks.mjs](../scripts/tasks.mjs)、[worker.mjs](../scripts/worker.mjs) | Codex 只读、准确续聊和隔离修复的受管路径。 | 按保存方案自动委派，与人工通道共用占用、预算和生命周期。 |
 | [state.mjs](../scripts/state.mjs)、[configure.mjs](../scripts/configure.mjs) | 现有 SQLite、项目启用和配置入口。 | 持久执行方案、会话 Pin、端与角色选择、对应能力与权限来源。 |
-| [baseline.mjs](../scripts/baseline.mjs)、[candidate.mjs](../scripts/candidate.mjs) | 固定 HEAD 加脏增量，隔离候选原型。 | 可重建 B 的实际差异服务、完整覆盖与容量边界，候选版本占用。 |
+| [baseline.mjs](../scripts/baseline.mjs)、[candidate.mjs](../scripts/candidate.mjs) | 固定 HEAD 加脏增量，隔离候选原型；PR #2 另存原脏内容。 | 完整覆盖与容量边界，候选版本占用。 |
+| [diff.mjs](../scripts/diff.mjs)（PR #2，待验收） | 基于 `git diff --no-index` 的 B→W 差异、版本绑定与字节分页。 | 合并前确认 `changes` 截断后的信息获取方式，以及差异版本与核验版本的关系。 |
 | [integration.mjs](../scripts/integration.mjs) | file_checks、版本与漂移检查、回写／恢复。 | 托管测试证据；新增父目录；严格模式的完整重建重验，未实现时保留准确受阻。 |
 | [doctor.mjs](../scripts/doctor.mjs) | 路径、版本和参数探针；后台与唤醒未验证。 | 实际运行时 PTY 探针、能力分模式降级，目标环境行为记录。 |
 | [自动测试](../test)、[CI](../.github/workflows/ci.yml) | 临时 Git 仓库、模拟 CLI、真实 PTY fixture 及打包检查。 | 不替代三端真实登录、权限、轮次、宿主唤醒和退出行为验收。 |
@@ -536,10 +539,12 @@ M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保�
 
 ## 15. 参考仓库方法与采用边界
 
-参考用于理解方法，实际实现优先复用本仓库现有模块。复制代码前核对对应许可证并保留所需声明；不引入完整桌面壳或账号层。
+参考用于理解方法与定位可复用实现，优先级按第 17 节执行：官方 CLI 能力优先于本仓库现有模块，本仓库现有模块优先于外部项目。复制代码前核对对应许可证并保留所需声明；外部路径以采用时的固定提交为准，下表未锁定提交的条目在 PR 中补齐。不引入完整桌面壳或账号层。
 
 | 参考 | 可借鉴的方法／位置 | 本项目采用边界 |
 | --- | --- | --- |
+| [openai/codex](https://github.com/openai/codex) | 官方非交互执行、结构化事件、会话恢复与权限控制；需要更完整持续交互时评估官方 app-server 协议。 | 直接调用官方 CLI／协议，不自造事件循环；app-server 仅在探针通过后启用，不从终端屏幕猜终态。 |
+| [Orca：app-server 连接](https://github.com/stablyai/orca/tree/aa7691f73aa8a758b11a862f4bfc41e8213ff783)（`src/main/codex/app-server/codex-app-server-connection.ts`、`codex-app-server-handshake.ts`） | Codex 持续连接的请求、事件分发与协议握手。 | 设计参考与代码复用限于连接、握手和事件映射；不引入桌面端、账号托管与凭据管理。 |
 | [antigravity-codex：Skill](https://github.com/19zbhy/antigravity-codex/blob/fb35e42f37e822fe6505cf7e659df4f645a8f5d9/plugin/skills/codex/SKILL.md)与 [runner](https://github.com/19zbhy/antigravity-codex/blob/fb35e42f37e822fe6505cf7e659df4f645a8f5d9/plugin/skills/codex/scripts/run-codex.sh) | Skill 任务交接、`run_codex_cmd()` 的进程 I/O、`extract_session_id_from_jsonl()` 从 `thread.started` 提取会话。 | 参考轻量入口与准确 ID；自行保持权限延续，不扫描桌面 SQLite、全局项目，不退出其他 App。 |
 | [Orca：CodeBuddy launch spec](https://github.com/stablyai/orca/blob/aa7691f73aa8a758b11a862f4bfc41e8213ff783/src/main/codebuddy/codebuddy-acp-launch-spec.ts)与[续聊上下文](https://github.com/stablyai/orca/blob/aa7691f73aa8a758b11a862f4bfc41e8213ff783/src/shared/agent-session/conversation-context/agent-session-continuation.ts) | `CODEBUDDY_LAUNCH_SPEC` 的独立启动规格、`buildAgentSessionContinuationPrompt()` 的限定上下文。 | 借鉴薄 adapter、原生终端交互体验与上下文组织；不嵌入整个桌面客户端或凭据管理。 |
 | [Herdr headless](https://github.com/herdrdev/herdr/blob/e8d7d9705a7a2c89cef4dd42079379f05685af87/src/server/headless.rs) | 独立进程拥有者、恢复与去重边界。 | 只作生命周期参考；与 herdr-core 独立仓库区分，不作为 M1 依赖。 |
@@ -569,5 +574,160 @@ M1 不依赖 hc 或自建图形设置页。M2 不能把跨 CLI 候选版本保�
 | V1.1 完整 PRD | 保留 26 项功能需求、48 项验收、权限／基线／回写／取消与生命周期边界。 |
 | V1.2 评审收敛版 | 明确默认结构化编排与人工终端；保留 Pin；精简重复 UI；SQLite 意图与回执；六态展示；真实差异与测试；最小跨 CLI 占用；依赖与 PTY 探针；诚实描述 M1 现状。 |
 | 最后三项补充 | 明确原规格与验收继承；A48 能力探针恢复到 Phase 0；人工接管写明先停 run、确认退出、同目录准确会话恢复、归还复核。 |
+| V1.3 复用优先版 | 新增复用优先级与不重复开发清单（第 17 节）、本仓库模块地图与外部实现定位（第 18 节）、PR #2 待验收与 PR #3–#6 路线、每个 PR 的复用说明模板（第 19 节）。FR01–FR26、A01–A48 的编号、场景与终态目标未改动。 |
 
 本版作为后续实现的统一需求入口，旧分享链接和聊天中的中间方案仅作历史，不再各自形成另一套有效标准。后续变更在本文件注明版本、原因、受影响 FR/A 和阶段；实现进度用证据更新，不删除尚未完成的验收项，也不将“已在文档中规定”写成“已经验证”。
+
+## 17. 复用优先原则
+
+本版不再重新设计软件。每项功能在开发前，都必须按下列顺序选择实现方式；只有前四种都不能满足时才自研。
+
+| 优先级 | 来源 | 实现原则 |
+| --- | --- | --- |
+| 1 | 官方 CLI 自带功能 | 直接调用官方命令或协议，不重写执行、扩展、恢复与权限机制。 |
+| 2 | 本仓库已有实现 | 优先扩展现有模块，保持接口与错误语义。 |
+| 3 | Orca、T3 Code 等成熟项目 | 核对许可证后复用可独立使用的代码或设计。 |
+| 4 | 成熟第三方库 | 使用已有稳定组件，不手写通用基础设施。 |
+| 5 | 自研 | 仅实现前四种方式不能满足的业务逻辑。 |
+
+判定规则：
+
+- 每个开发 PR 必须说明复用了什么、来源在哪里、剩余部分为什么需要自行实现。只在 PRD 末尾列几个参考链接、实际开发时又从头实现，不算满足本节。
+- 复用不等于接管：可以从参考项目取连接、握手、启动规格、上下文交接等局部实现，不引入其桌面壳、账号托管、凭据管理或完整事件平台。
+- 复制代码前核对对应许可证并保留所需声明；外部文件以固定提交为准，新增依赖在 PR 中记录版本与许可证。
+- 官方 CLI 的账号、模型、档位、审批与会话恢复始终归 CLI 自身；插件只保存偏好、校验能力并记录实际生效来源。
+- 复用现有模块时沿用其校验与错误处理，不因为“先跑通”绕过路径、权限或版本检查。
+
+### 不重复开发清单
+
+| 功能 | 优先使用 | 插件自身负责 |
+| --- | --- | --- |
+| AI 账号登录 | 各官方 CLI | 检查就绪状态 |
+| 模型选择 | CLI 原生能力 | 保存执行端偏好 |
+| 推理档位 | CLI 原生参数 | 参数传递及能力校验 |
+| 会话恢复 | CLI 原生 session ID | 项目、权限、任务绑定 |
+| 权限审批 | CLI 官方权限机制 | 授权范围检查 |
+| 终端交互 | `node-pty`、`xterm.js` | 任务归属和控制权 |
+| 文件差异 | Git 原生 diff | B→W 基线及版本绑定 |
+| 工作区隔离 | Git worktree | 脏内容初始化、归属与回写 |
+| 任务持久化 | 已有 SQLite | 任务状态及恢复规则 |
+| 后台保活 | 经验证的 herdr-core | runner 和任务生命周期 |
+
+PR #2 用 `git diff --no-index` 生成差异，是正确的复用方向：没有必要自己实现文本差异算法。但 Git 不知道哪个文件状态是用户委派任务时的 B，也不知道 Google 已经审查了哪个候选版本，因此基线绑定、版本一致性、证据核验与受控回写仍是本插件必须承担的核心业务逻辑。
+
+### 仍然必须自行实现
+
+- **B 的定义与持久化**：委派时的脏增量、原 index、符号链接与不可重建内容的处理。
+- **版本一致性**：候选版本、验证输入、审查结论与回写前置条件互相对应，旧结论随内容变化失效。
+- **任务归属与幂等**：跨 MCP、runner、人工终端、回写 stage 的统一占用、取消、预算和恢复。
+- **证据分层**：CLI 自述、命令执行、文件观察、Google 审查分别记录，互不冒充。
+- **授权边界**：分析不等于修改；回写不自动 stage／commit／push。
+- **安全交付**：路径、符号链接、新增父目录、失败逆序恢复与外部新编辑保护。
+
+## 18. 源码地图与可复用实现
+
+本节是执行 Agent 的入口，避免每次重新搜索整个项目。结构与职责变化时同步更新 18.1。
+
+### 18.1 本仓库模块地图
+
+| 现有模块 | 后续用途 |
+| --- | --- |
+| [server.mjs](../scripts/server.mjs) | 复用现有 MCP 工具注册、参数校验与调用机制 |
+| [state.mjs](../scripts/state.mjs) | 扩展持久执行方案、任务配置快照 |
+| [configure.mjs](../scripts/configure.mjs) | 扩展全局默认、项目设置 |
+| [tasks.mjs](../scripts/tasks.mjs) | 统一任务入口、执行端选择、预算及返修次数 |
+| [worker.mjs](../scripts/worker.mjs) | 复用受管执行、进程和输出处理 |
+| [codex-review.mjs](../scripts/codex-review.mjs) | 保留 Codex 官方调用及事件解析 |
+| [baseline.mjs](../scripts/baseline.mjs) | 复用脏工作区基线与路径检查 |
+| [candidate.mjs](../scripts/candidate.mjs) | 复用候选工作区和真实基线内容 |
+| [diff.mjs](../scripts/diff.mjs) | PR #2 新增的版本绑定、有界差异服务，待合并 |
+| [integration.mjs](../scripts/integration.mjs) | 扩展真实验证、新目录回写与恢复 |
+| [terminal.mjs](../scripts/terminal.mjs) | 复用原生 CLI 终端、接入统一任务归属 |
+| [doctor.mjs](../scripts/doctor.mjs) | 扩展 CLI 能力探针 |
+| [skills/bridge/SKILL.md](../skills/bridge/SKILL.md) | Google 主模型的编排工作流 |
+| [rules/orchestrator.md](../rules/orchestrator.md) | 主模型协作规则 |
+| [ui/terminal.html](../ui/terminal.html) | 继续复用现有终端界面 |
+
+### 18.2 外部实现定位
+
+链接与采用边界见第 15 节；下表补充固定提交、具体文件与采用方式。许可证状态未核对的条目，复制前必须先确认并在 PR 记录。
+
+| 仓库 | 固定提交 | 文件／函数 | 采用方式 | 许可证 |
+| --- | --- | --- | --- | --- |
+| [openai/codex](https://github.com/openai/codex) | 采用时锁定 release tag | 非交互执行、`exec resume`、结构化事件；持续交互评估官方 app-server | 直接调用 | 不涉及复制 |
+| [Orca](https://github.com/stablyai/orca/tree/aa7691f73aa8a758b11a862f4bfc41e8213ff783) | `aa7691f` | `src/main/codex/app-server/codex-app-server-connection.ts`、`codex-app-server-handshake.ts`、`src/main/codebuddy/codebuddy-acp-launch-spec.ts`、`src/shared/agent-session/conversation-context/agent-session-continuation.ts` | 设计参考／局部代码复用 | 待核对 |
+| [T3 Code](https://github.com/pingdotgg/t3code/tree/2933415fdf69ddf168db214264e80f3b3df2723f) | `2933415` | `docs/internals/01_architecture.md`、`docs/internals/03_providers.md`、`apps/server/src/orchestration-v2/EffectOutbox.ts` | 设计参考（持久派工意图、回执、异常恢复） | 待核对 |
+| [antigravity-codex](https://github.com/19zbhy/antigravity-codex/tree/fb35e42f37e822fe6505cf7e659df4f645a8f5d9) | `fb35e42` | `plugin/skills/codex/SKILL.md`、`plugin/skills/codex/scripts/run-codex.sh`、`run_codex_cmd()`、`extract_session_id_from_jsonl()` | 设计参考／局部代码复用 | 待核对 |
+| [herdr-core](https://github.com/herdrdev/herdr-core/tree/c0a21b938794657b4a1a02325d220c349630ef8d) | `c0a21b9` | `crates/herdr-core/src/platform/macos_launchd.rs`、`unix.rs`、`docs/commands.md` | M3 选定发行版后按设计复用 | 待核对 |
+
+Orca 最值得复用的是 CLI 适配与会话连接能力，不需要引入它的整个桌面端、账号托管和凭据管理。T3 的派工与恢复边界用于 PR #6，不需要照搬其事件平台。herdr-core 仅在确实需要退出 AGY 后后台继续运行时引入，沿用 hc 托管 runner、runner 用独立 pipes 调用官方 CLI 的架构，不把 PTY 屏幕输出冒充原生事件。
+
+### 18.3 采用边界
+
+- 外部代码按固定提交取最小实现，随本项目 Node 版本与模块格式适配，不整包拷贝。
+- 不复制 UI 框架、账号系统、遥测与许可证不明确的部分。
+- 参考实现的行为不能替代目标 Mac 上的能力探针；采用后仍需按 FR23 与 Phase 0 记录实际版本与限制。
+- 新增依赖必须说明为何不能复用第 1–3 优先级来源。
+
+## 19. 推进顺序与 PR 交付要求
+
+### 19.1 PR #2 待验收（真实基线差异）
+
+| 项目 | 状态 |
+| --- | --- |
+| 分支／HEAD | `feat/baseline-diff` / `c9277077f6fefe8511478a0c78d303053ba3eda9` |
+| 目标分支 | `main` / `b4c0b50` |
+| 状态 | OPEN，CI 通过，未合并 |
+
+合并前确认：
+
+- `changes` 按 8 KiB 截断后只给计数与摘要，没有独立翻页；需要明确这属于可接受的信息获取方式，还是补一个文件清单游标。
+- 差异 `version` 是 B／W 内容与类型的摘要，`verification.version` 还包含验证输入，两者不能互换。
+- README 描述与工具实际行为一致；CI 对应最终 HEAD。
+- 未在目标 Mac 的 AGY 中实机复核前，不把 A12 差异分支记为通过。
+
+### 19.2 后续 PR
+
+| 阶段 | 范围 | 复用 | 完成判定 |
+| --- | --- | --- | --- |
+| PR #3 持久执行方案 | 默认 CLI、项目覆盖、单次指定、任务方案快照 | `state.mjs`、`configure.mjs`、`tasks.mjs`、现有 SQLite | 方案来源与 revision 进入任务快照；不重做模型选择界面；宿主会话身份不可靠时 Pin 明确未就绪 |
+| PR #4 真实托管验证 | 运行已登记测试命令，分开记录 `fileChecks` 与 `commandChecks` | `worker.mjs`、`integration.mjs` | 绑定候选版本、真实 argv 与退出；`file_checks` 不冒充测试实跑 |
+| PR #5 新目录安全回写 | 新增父目录归属与失败恢复 | `integration.mjs` 的 apply／`recover_apply` | 失败只清理本次创建且仍为空的目录，不递归删除用户内容 |
+| PR #6 统一派工与生命周期 | 终端与 runner 统一归属、取消、返修计数 | `terminal.mjs`、`tasks.mjs`；参考 T3 的 `EffectOutbox` | `queued`／`maybe_sent`／`confirmed` 持久化；不确定是否已发送的写任务不自动重发 |
+| M1 实机验收 | 从 Google 普通对话发起，沿用保存的 Codex 方案完成执行、差异、验证、复核与回写 | 上述全部 | 按 A 项 Codex／连接内分支记录证据 |
+| M2 多 CLI | CodeBuddy、Claude Code 适配、角色分工与跨 CLI 审查 | 官方接口、Orca 适配方式 | 三端分别验证；跨 CLI 审查绑定候选版本 |
+
+### 19.3 每个 PR 的复用说明
+
+开发 PR 正文统一附以下内容，缺失视为未完成：
+
+```text
+对应 PRD 需求及验收编号：
+
+本仓库复用模块：
+- 文件：
+- 函数：
+
+官方 CLI 复用能力：
+- 命令或协议：
+- 版本及验证情况：
+
+参考外部仓库：
+- 仓库：
+- 固定提交：
+- 文件及函数：
+- 采用方式：直接调用 / 代码复用 / 设计参考
+- 许可证检查：
+
+必须自行实现的部分：
+- 原因：
+
+新增测试及实机验证：
+剩余限制：
+```
+
+### 19.4 维护规则
+
+- 不因强调复用而删减 FR／A；需求缺失按新增编号处理，不改写既有编号。
+- 本节的路线随 PR 合并更新；模块职责变化同步第 18.1 节。
+- 复用说明与许可证记录进入 PR 正文，不只写在聊天或评审意见中。

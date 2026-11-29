@@ -107,7 +107,7 @@ PTY 检查失败只将**人工终端能力**标为不可用并说明原因，不
 
 ## 参考与基线
 
-- [完整 PRD v1.2](PRD.md)：产品约束、48 条终态验收及里程碑定义。
+- [完整 PRD v1.3](PRD.md)：产品约束、48 条终态验收、复用优先原则及里程碑定义。
 - [v0.9.0 固定基线 README](https://github.com/easonwong2026-del/agy-orchestrator/blob/61ee17c20f3beba73003923ca8b5ddbbfeec0841/README.md)：历史实现与已报告验证范围；不代表本文全部探针已完成。
 - [AGY 原生子代理](https://antigravity.google/docs/subagents)与[Hooks](https://antigravity.google/docs/hooks)：入口以目标宿主实际提供的能力为准。
 - [herdr-core macOS 托管实现参考](https://github.com/herdrdev/herdr-core/blob/c0a21b938794657b4a1a02325d220c349630ef8d/crates/herdr-core/src/platform/macos_launchd.rs)：固定源码参考；不能代替目标发行版本的实际启动与保活证据。

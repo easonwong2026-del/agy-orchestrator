@@ -1,12 +1,12 @@
 # AGY Orchestrator
 
-在 Antigravity 内调用本机 CLI 的工程任务编排插件。产品目标和后续开发以 [PRD v1.2](docs/PRD.md) 为准，当前处于 Phase 0 和 M1 收口阶段。
+在 Antigravity 内调用本机 CLI 的工程任务编排插件。产品目标和后续开发以 [PRD v1.3](docs/PRD.md) 为准，当前处于 Phase 0 和 M1 收口阶段。
 
 当前预览版可在 Antigravity 面板直接操作本机 CLI，也提供 Codex 只读任务、按原会话 ID 续聊、隔离候选修复、文件内容核验和受控回写。
 
 ## 项目文档
 
-- [完整 PRD v1.2](docs/PRD.md)：默认 Google 主模型编排、执行方案与 Session Pin、双通道、26 项功能需求、48 条终态验收、里程碑及参考仓库方法。
+- [完整 PRD v1.3](docs/PRD.md)：默认 Google 主模型编排、执行方案与 Session Pin、双通道、26 项功能需求、48 条终态验收、复用优先与不重复开发清单、本仓库模块地图与外部实现定位、PR 推进顺序及每个 PR 的复用说明模板。
 - [Phase 0 目标 Mac 能力探针](docs/PHASE0.md)：先确认原生完成唤醒、Codex 权限与准确续聊、可选 hc launchd 的实际边界。
 - [当前安装与验收记录](INSTALL.md)：现有版本的操作方式与验证说明。
 
@@ -60,7 +60,7 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 | M2 | 多 CLI 适配、角色路由、跨 CLI 候选审查；宿主支持时接入原生完成唤醒 | 待开发；唤醒能力先在 Phase 0 探测 |
 | M3 | 可选 hc 后台、通知与复核体验、终态验收记录收口 | 按需推进；未实现或不支持不计通过 |
 
-### 已有验收记录（不代表 PRD v1.2 全部通过）
+### 已有验收记录（不代表 PRD v1.3 全部通过）
 
 | PRD 验收项 | 已验证分支及环境 | 待验证 |
 | --- | --- | --- |
