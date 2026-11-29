@@ -16,11 +16,13 @@ PRD 描述目标规格，本文下方描述当前预览版；文档更新不表�
 
 在 Antigravity 左侧插件菜单打开 **CLI 终端**，选择已启用的 Git 工作树和已安装的 CLI，点击 **启动终端**。续聊、权限确认、修改、中断和退出都在 CLI 自己的界面操作。只要插件 MCP 服务保持运行，重新打开面板即可接回原来的终端。
 
-在已启用的 Antigravity 项目里说「派给 Codex 在 CLI 终端里只读检查当前项目」。派活会打开同一面板。新启动的 Codex 会直接收到任务。已有终端会显示待提交任务，在 CLI 的提示词输入区就绪后点击 **粘贴到终端**，检查内容并按 Enter。Claude Code 和 CodeBuddy 也使用面板里的粘贴流程。
+在已启用的 Antigravity 项目里直接提出工程目标即可：普通任务默认交给托管 runner，用户不需要粘贴提示词或按 Enter。只有登录、原生设置、人工操作或接管时才打开 CLI 终端，并按面板提示粘贴和提交。
 
 在 macOS 上运行 `npm ci` 和 `npm run install:local` 可将插件安装到 Antigravity 本机插件目录，并固定当前 Node 和已找到的 CLI 路径。启用按 Git 工作树生效。首次配置见 [安装与启用](INSTALL.md)。
 
 按 [macOS 真机安装与验收说明](INSTALL.md) 安装到临时 Antigravity 项目，再验证 MCP、Codex 只读权限和候选任务。
+
+派工记录持久化在 SQLite：`queued`（已登记、未发送）→ 发送前 `maybe_sent` → 取得可关联的 CLI 原生回执才是 `confirmed`。人工确认单独存 `operator_ack_at`，不能冒充原生确认。进程中断或 MCP 重启后，未确认的写任务保持未知状态，不会自动重发。
 
 ## 本地验证
 

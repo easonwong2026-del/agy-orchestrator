@@ -3,6 +3,7 @@ import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { prepareCandidate } from './candidate.mjs';
 import { candidateSandboxArgs, candidateWriteVerified, reviewArgs, reviewBinding, sessionIdPattern } from './codex-review.mjs';
 import { checkManagedCandidate, recordManagedResult } from './integration.mjs';
+import { markConfirmed, markMaybeSent } from './dispatch.mjs';
 import { groupState, recordEvent } from './progress.mjs';
 import { gitOutput, openState } from './state.mjs';
 import { testArgv } from './validation.mjs';
@@ -90,6 +91,8 @@ async function run({ id, goal, codexPath }) {
               .run(directory, head, binding, id);
             const args = spec ? candidateSandboxArgs(directory, testArgv(directory, spec.command), true)
               : reviewArgs(directory, task.session_target, task.mode);
+            const pendingDispatch = db.prepare("SELECT id FROM dispatches WHERE task_id = ? AND channel = 'runner'").get(id);
+            if (pendingDispatch) markMaybeSent(db, pendingDispatch.id);
             child = spawn(codexPath, args,
               { cwd: directory, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
           }
@@ -153,6 +156,12 @@ async function run({ id, goal, codexPath }) {
         const data = JSON.parse(line.toString('utf8'));
         if (data.type === 'thread.started' && typeof data.thread_id === 'string' && sessionIdPattern.test(data.thread_id)) {
           evidence.sessionId = data.thread_id;
+          try {
+            const row = db.prepare("SELECT id FROM dispatches WHERE task_id = ? AND channel = 'runner'").get(id);
+            if (row) markConfirmed(db, row.id, data.thread_id);
+          } catch {
+            recordEvent(db, id, 'dispatch_confirm_failed');
+          }
           recordEvent(db, id, 'codex_connected');
           if (initial.session_target && data.thread_id !== initial.session_target) stop('session_mismatch');
         }

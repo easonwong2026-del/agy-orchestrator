@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { reviewBinding, sessionIdPattern } from './codex-review.mjs';
 import { taskDiff } from './diff.mjs';
+import { insertDispatch } from './dispatch.mjs';
 import { capabilities } from './doctor.mjs';
 import { activePlanSettings, backendInput, requireCodex, resolvePlan, reviewAuthorization, setSessionPin, taskPlan } from './execution-plan.mjs';
 import { integrationResult, integrationTools } from './integration.mjs';
@@ -169,6 +170,7 @@ function start({ project: path, requestId, goal, title, cli, workspace = 'source
       .run(id, project, requestId, digest, owner, profile.version, codex.version, deadline, workspace, parentTaskId,
         session, parent?.binding ?? null, parent?.run_directory ?? null, parent?.baseline_head ?? null, workflowId, workflowDeadline, mode,
         title?.trim() || null, JSON.stringify(snapshot), Number(Boolean(requiresManaged)));
+    insertDispatch(database, { project, backend: plan.backend, requestId, digest, channel: 'runner', taskId: id, owner });
     database.exec('COMMIT');
   } catch (error) {
     database.exec('ROLLBACK');
@@ -269,7 +271,7 @@ export const taskTools = {
   set_session_pin: tool('Set or clear a temporary execution preference when the host provides verified conversation identity.', {
     project, cli: backendInput, expiresAt: { type: 'number', description: 'Unix epoch milliseconds. Omit cli to clear.' },
   }, args => setSessionPin(undefined, projectRoot(args.project), args.cli, args.expiresAt), ['project']),
-  start_task: tool('Run a legacy isolated read-only review when explicitly requested. For normal delegation use open_terminal.', {
+  start_task: tool('Delegate an engineering task to the managed Codex runner. This is the default path for normal work: no manual paste or Enter. Use workspace candidate for isolated modification and resume_task for continuation.', {
     project, title, requestId: { type: 'string' }, goal: { type: 'string' }, cli: backendInput,
     workspace: { type: 'string', enum: ['source', 'candidate'], description: 'Review the current worktree or a new isolated copy. Defaults to source.' },
   }, start, ['project', 'requestId', 'goal']),

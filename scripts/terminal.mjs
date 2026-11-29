@@ -1,13 +1,15 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node-pty';
+import { acknowledgeDispatch, createDispatch, digestOf, markDispatchState, markMaybeSent, setUiState } from './dispatch.mjs';
 import { executable } from './doctor.mjs';
 import { backendInput, requireCodex } from './execution-plan.mjs';
-import { projectRoot } from './state.mjs';
+import { openState, projectRoot } from './state.mjs';
 import { dashboard, effectivePlan, projectSettings } from './tasks.mjs';
 
 const access = randomUUID();
 const sessions = new Map();
-const submissions = new Map();
+let db;
+const state = () => db ??= openState();
 const programs = { codex: 'Codex', claude: 'Claude Code', codebuddy: 'CodeBuddy' };
 // shortcut: retain recent PTY output in memory; use terminal snapshots if longer scrollback is needed.
 const backlog = 256 * 1024;
@@ -88,13 +90,6 @@ export function openTerminal({ project: path, cli: requestedBackend, goal, reque
   if (!prompt || prompt.length > 8000 || /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(prompt)) {
     throw new Error('任务须为 1–8000 字的普通文本。');
   }
-  const receiptKey = JSON.stringify([project, requestId]);
-  const digest = createHash('sha256').update(prompt).digest('hex');
-  const previous = submissions.get(receiptKey);
-  if (previous) {
-    if (previous.digest !== digest || previous.requestedBackend !== requestedBackend) throw new Error('该 requestId 已用于其他任务。');
-    return previous.result;
-  }
   const profile = projectSettings(project);
   if (!profile.enabled) throw new Error('该工作树尚未启用。');
   const plan = effectivePlan(project, requestedBackend);
@@ -103,20 +98,27 @@ export function openTerminal({ project: path, cli: requestedBackend, goal, reque
   const key = sessionKey(project, cli);
   let session = sessions.get(key);
   const initialPrompt = (!session || session.exitCode !== null) && !session?.pending.length;
+  const { record, created } = createDispatch(state(), { project, backend: cli, requestId,
+    digest: digestOf(prompt), channel: 'terminal', owner: process.pid, uiState: initialPrompt ? 'started' : 'queued' });
+  if (!created) {
+    return { project, cli, requestId, dispatchId: record.id, dispatchState: record.state,
+      state: record.ui_state ?? record.state, message: `该请求已登记为 ${record.state}，不会自动重发。` };
+  }
   const text = `任务来自 Antigravity。\n\n${prompt}`;
   if (!session || session.exitCode !== null) {
+    if (initialPrompt) markMaybeSent(state(), record.id);
     launch(project, cli, { cols: 100, rows: 32 }, initialPrompt ? text : undefined);
     session = sessions.get(key);
   }
   if (!initialPrompt && session.pending.length >= 8) throw new Error('该终端的待发送任务已满。');
+  const dispatchState = initialPrompt ? 'maybe_sent' : 'queued';
   const result = {
-    project, cli, requestId, state: initialPrompt ? 'started' : 'queued',
+    project, cli, requestId, dispatchId: record.id, dispatchState,
+    state: initialPrompt ? 'started' : 'queued',
     executionPlan: { ...plan, mode: 'interactive', authorization: { source: 'project_enabled', revision: profile.version } },
     message: initialPrompt ? '已在 CLI 终端启动任务。请在面板查看运行。' : '任务已送达 CLI 终端。请在提示词输入区就绪后粘贴并提交。',
   };
-  if (!initialPrompt) session.pending.push({ id: randomUUID(), text, result });
-  if (submissions.size >= 128) submissions.delete(submissions.keys().next().value);
-  submissions.set(receiptKey, { digest, requestedBackend, result });
+  if (!initialPrompt) session.pending.push({ id: randomUUID(), dispatchId: record.id, text, result });
   return result;
 }
 
@@ -156,11 +158,17 @@ function handlePending({ id, dispatchId, action, bracketed }) {
     if (!profile.enabled || profile.version !== next.result.executionPlan.authorization.revision) {
       throw new Error('项目授权已变化，请移除这项待提交任务后重新派发。');
     }
+    // Persist the possible side effect before touching the terminal.
+    markMaybeSent(state(), next.dispatchId);
+    setUiState(state(), next.dispatchId, 'pasted');
     // Bracketed paste keeps line breaks inside the editor. Without it, paste one line without Enter.
     session.pty.write(bracketed
       ? `\x1b[200~${next.text.replaceAll('\n', '\r')}\x1b[201~`
       : next.text.replaceAll('\n', ' '));
-  } else if (action !== 'discard') throw new Error('任务操作无效。');
+  } else if (action === 'discard') {
+    markDispatchState(state(), next.dispatchId, 'cancelled');
+    setUiState(state(), next.dispatchId, 'discarded');
+  } else throw new Error('任务操作无效。');
   session.pending.shift();
   Object.assign(next.result, action === 'paste'
     ? { state: 'pasted', message: '已粘贴到 CLI，等待在终端提交。' }
@@ -170,6 +178,8 @@ function handlePending({ id, dispatchId, action, bracketed }) {
 
 export function closeTerminals() {
   for (const session of sessions.values()) if (session.exitCode === null) session.pty.kill();
+  try { db?.close(); } catch { /* The database may already be closed at shutdown. */ }
+  db = undefined;
 }
 
 const str = { type: 'string' };
@@ -200,6 +210,12 @@ export const terminalTools = {
   terminal_pending: appTool('Paste or discard a dispatched prompt from the CLI panel.', {
     access: str, id: str, dispatchId: str, action: str, bracketed: { type: 'boolean' },
   }, ['access', 'id', 'dispatchId', 'action'], withAccess(handlePending)),
+  terminal_ack: appTool('Record that the operator saw the CLI accept a prompt. This is manual evidence, never a native confirmation.', {
+    access: str, dispatchId: str,
+  }, ['access', 'dispatchId'], withAccess(({ dispatchId }) => {
+    const record = acknowledgeDispatch(state(), dispatchId);
+    return { dispatchId: record.id, state: record.state, operatorAcknowledgedAt: record.operator_ack_at };
+  })),
 };
 
 function withAccess(run) {

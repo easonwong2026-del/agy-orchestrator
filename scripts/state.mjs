@@ -168,6 +168,29 @@ export function openState() {
         PRAGMA user_version = 10;
       `);
     }
+    if (user_version < 11) {
+      db.exec(`
+        CREATE TABLE dispatches (
+          id TEXT PRIMARY KEY,
+          project TEXT NOT NULL,
+          backend TEXT NOT NULL,
+          channel TEXT NOT NULL CHECK (channel IN ('terminal', 'runner')),
+          request_id TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          task_id TEXT,
+          state TEXT NOT NULL CHECK (state IN ('queued', 'maybe_sent', 'confirmed', 'failed', 'cancelled', 'unknown')),
+          owner TEXT NOT NULL,
+          ui_state TEXT,
+          session_id TEXT,
+          operator_ack_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE(channel, project, request_id)
+        );
+        CREATE INDEX dispatches_project ON dispatches(project, created_at DESC);
+        PRAGMA user_version = 11;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
