@@ -259,6 +259,7 @@ export function taskDiff(row, { cursor = 0, limit = pageLimit, version, changesC
     version: digest,
     baseline: { head: source.baseline.head, headName: source.baseline.headName },
     changeCount: changes.length,
+    binaryChanges: changes.filter(change => change.binary).length,
     summary,
     changes: page?.list,
     changesCursor: page ? changesCursor ?? 0 : undefined,

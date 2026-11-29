@@ -123,6 +123,19 @@ export function openState() {
         PRAGMA user_version = 7;
       `);
     }
+    if (user_version < 8) {
+      db.exec(`
+        CREATE TABLE test_registrations (project TEXT PRIMARY KEY, revision INTEGER NOT NULL, command TEXT);
+        CREATE TABLE candidate_reviews (
+          task_id TEXT NOT NULL REFERENCES tasks(id), version TEXT NOT NULL,
+          diff_cursor INTEGER NOT NULL DEFAULT 0, files_cursor INTEGER NOT NULL DEFAULT 0,
+          diff_done INTEGER NOT NULL DEFAULT 0, files_done INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (task_id, version)
+        );
+        ALTER TABLE tasks ADD COLUMN verification_spec TEXT;
+        PRAGMA user_version = 8;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');

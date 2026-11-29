@@ -29,6 +29,21 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs enable /absolute/pr
 
 M1 的运行端为 Codex。可以提前保存 Claude Code 或 CodeBuddy，派活时会报告该执行端尚未就绪。保存偏好与启用项目、确认只读和确认候选修复分别生效。隔离审核任务保留登记时的方案，续聊沿用原会话。Session Pin 需要宿主提供可验证的会话身份，当前 MCP 接口会报告未就绪。
 
+### 托管测试
+
+用本机的 `configure.mjs set-test` 登记项目的验证命令和相关输入。命令在候选工作树中以 argv 数组执行。请使用绝对路径指定可执行文件，测试代码与输入用相对于候选工作树的路径。
+
+```sh
+PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs set-test /absolute/project \
+  '{"argv":["/absolute/path/to/node","--test","test/smoke.test.mjs"],"inputs":["package-lock.json"]}'
+```
+
+1. 对修复候选调用 `get_result` 并传入 `diff: true`。读完同一版本的两套分页，直到 `reviewComplete: true`，再判断差异是否满足任务要求。
+2. 调用 `verify_candidate`，传入候选任务 ID、`runTests: true`、此次差异的 `diffVersion` 和用于重试的 `requestId`。可同时提供独立的文件检查。返回的任务 ID 用于查询测试进度或取消。
+3. 测试结束后查看候选任务的 `verification`，分别核对 `fileChecks` 和 `commandChecks`。如果测试修改了候选，先复核更新的差异并重新验证。回写使用 `verification.version`。
+
+已登记命令的项目需要通过托管验证才能回写。命令、输入或环境变化需要重新建立证据。用 `test-registration` 查看登记，用 `clear-test` 清除登记。
+
 ## 用临时项目验收
 
 先在一个临时 Git 项目里验证。需要 Antigravity 桌面 App、已登录的 Codex CLI、Git，以及 Node.js 22.13 或更新版本。安装和 MCP 预检不会发起 Codex 模型请求。第 3 步的权限探针和第 4 步的实际任务会使用 Codex 额度。

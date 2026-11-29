@@ -378,6 +378,7 @@ test('binary and unreadable files stay listed with their status and reason', () 
     const byName = new Map(result.changes.map(change => [change.name, change]));
     assert.equal(result.complete, false);
     assert.equal(result.changesTruncated, false);
+    assert.equal(result.binaryChanges, 1);
     assert.equal(byName.get('bin.dat').binary, true);
     assert.equal(byName.get('bin.dat').diffAvailable, true);
     assert.equal(byName.get('broken.txt').diffAvailable, false);

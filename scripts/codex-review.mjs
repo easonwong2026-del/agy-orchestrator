@@ -20,12 +20,17 @@ export function reviewArgs(directory, sessionId, mode = 'review') {
   return [...options, ...(sessionId ? ['resume', '--json', sessionId] : ['--json']), '-'];
 }
 
-export function candidateWriteVerified(executable, directory) {
+export function candidateSandboxArgs(directory, argv, includeManagedConfig = false) {
+  return ['sandbox', '-P', repairProfile, '-C', directory, '-c', repairConfig(directory),
+    ...(includeManagedConfig ? ['--include-managed-config'] : []), '--', ...argv];
+}
+
+export function candidateWriteVerified(executable, directory, includeManagedConfig = false) {
   const marker = `.agy-permission-${randomUUID()}`;
   const insidePath = join(directory, marker);
   const outsidePath = join(dirname(directory), marker);
-  const attempt = path => spawnSync(executable, ['sandbox', '-P', repairProfile, '-C', directory,
-    '-c', repairConfig(directory), '--', '/usr/bin/touch', path], { cwd: directory, encoding: 'utf8', timeout: 1500, maxBuffer: 64 * 1024 });
+  const attempt = path => spawnSync(executable, candidateSandboxArgs(directory, ['/usr/bin/touch', path], includeManagedConfig),
+    { cwd: directory, encoding: 'utf8', timeout: 1500, maxBuffer: 64 * 1024 });
   try {
     const inside = attempt(insidePath);
     if (inside.status !== 0 || !existsSync(insidePath)) return false;

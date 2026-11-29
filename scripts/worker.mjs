@@ -1,13 +1,16 @@
 import { spawn } from 'node:child_process';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { prepareCandidate } from './candidate.mjs';
-import { candidateWriteVerified, reviewArgs, reviewBinding, sessionIdPattern } from './codex-review.mjs';
+import { candidateSandboxArgs, candidateWriteVerified, reviewArgs, reviewBinding, sessionIdPattern } from './codex-review.mjs';
+import { checkManagedCandidate, recordManagedResult } from './integration.mjs';
 import { groupState, recordEvent } from './progress.mjs';
 import { gitOutput, openState } from './state.mjs';
+import { testArgv } from './validation.mjs';
 
 const lineLimit = 2 * 1024 * 1024;
 const outputLimit = 50 * 1024 * 1024;
-const terminal = ['awaiting_review', 'blocked', 'cancelled', 'timed_out', 'unknown'];
+const terminal = ['awaiting_review', 'verified', 'blocked', 'cancelled', 'timed_out', 'unknown'];
+const logLimit = 4096;
 
 function compactSummary(text) {
   if (typeof text !== 'string') return null;
@@ -20,8 +23,8 @@ function compactSummary(text) {
 
 async function run({ id, goal, codexPath }) {
   const db = openState();
-  const get = db.prepare(`SELECT project, workspace, state, stop, deadline, run_directory, baseline_head,
-    binding, session_target, mode FROM tasks WHERE id = ?`);
+  const get = db.prepare(`SELECT id, parent_id, project, workspace, state, stop, deadline, run_directory, baseline_head,
+    binding, session_target, mode, verification_spec FROM tasks WHERE id = ?`);
   const set = db.prepare(`UPDATE tasks SET state = CASE WHEN stop = 1 AND ? <> 'unknown' THEN 'cancelled' ELSE ? END,
     evidence = ? WHERE id = ?
     AND state IN ('preparing', 'running', 'stopping')`);
@@ -30,10 +33,11 @@ async function run({ id, goal, codexPath }) {
   try {
     const initial = get.get(id);
     if (!initial || terminal.includes(initial.state)) return;
+    const spec = initial.mode === 'verify' ? JSON.parse(initial.verification_spec) : null;
     heartbeat.run(process.pid, Date.now(), id);
     let directory = initial.run_directory ?? initial.project;
     let head = initial.baseline_head;
-    if (initial.workspace === 'candidate' && !initial.session_target) {
+    if (initial.workspace === 'candidate' && !initial.session_target && !spec) {
       recordEvent(db, id, 'preparing_candidate');
       try {
         const candidate = prepareCandidate(initial.project, () => {
@@ -53,7 +57,8 @@ async function run({ id, goal, codexPath }) {
         return;
       }
     }
-    if (initial.mode === 'fix' && !initial.stop && !candidateWriteVerified(codexPath, directory)) {
+    if ((initial.mode === 'fix' || spec) && !initial.stop && process.connected && Date.now() < initial.deadline
+        && !candidateWriteVerified(codexPath, directory, Boolean(spec))) {
       save('blocked', { stage: 'candidate_permissions', detail: 'Codex 候选写入权限探针未通过。' });
       return;
     }
@@ -69,6 +74,7 @@ async function run({ id, goal, codexPath }) {
           let binding;
           try {
             binding = reviewBinding(task.project, directory, codexPath);
+            if (spec) checkManagedCandidate(db, task, spec, codexPath);
             if (task.session_target && task.workspace === 'candidate'
                 && gitOutput(directory, ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== task.baseline_head) {
               throw new Error('候选 HEAD 在启动前发生变化。');
@@ -77,12 +83,14 @@ async function run({ id, goal, codexPath }) {
             binding = null;
             save('blocked', { stage: 'bind_codex', detail: compactSummary(error.message) });
           }
-          if (binding && task.session_target && binding !== task.binding) {
+          if (binding && (task.session_target || spec) && binding !== task.binding) {
             save('blocked', { stage: 'bind_codex', detail: '续聊绑定在启动前发生变化。' });
           } else if (binding) {
             db.prepare('UPDATE tasks SET run_directory = ?, baseline_head = ?, binding = ? WHERE id = ?')
               .run(directory, head, binding, id);
-            child = spawn(codexPath, reviewArgs(directory, task.session_target, task.mode),
+            const args = spec ? candidateSandboxArgs(directory, testArgv(directory, spec.command), true)
+              : reviewArgs(directory, task.session_target, task.mode);
+            child = spawn(codexPath, args,
               { cwd: directory, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
           }
         }
@@ -99,7 +107,10 @@ async function run({ id, goal, codexPath }) {
       resumedSessionId: initial.session_target,
       signal: null, exitCode: null, outputIncomplete: false, processCleanup: 'unconfirmed',
       commandCount: 0,
+      ...(spec && { stage: 'command_checks', directory, argv: spec.command.argv.map(compactSummary),
+        startedAt: new Date().toISOString(), sandbox: 'codex_candidate' }),
     };
+    const logs = { stdoutBytes: Buffer.alloc(0), stderrBytes: Buffer.alloc(0) };
     let partial = Buffer.alloc(0);
     let dropping = false;
     let stopReason;
@@ -161,12 +172,13 @@ async function run({ id, goal, codexPath }) {
 
     function consume(chunk, field) {
       evidence[field] += chunk.length;
+      if (spec && logs[field].length < logLimit) logs[field] = Buffer.concat([logs[field], chunk.subarray(0, logLimit - logs[field].length)]);
       if (evidence.stdoutBytes + evidence.stderrBytes > outputLimit) {
         evidence.outputIncomplete = true;
         stop('output_limit');
         return;
       }
-      if (field !== 'stdoutBytes') return;
+      if (spec || field !== 'stdoutBytes') return;
       for (let cursor = 0; cursor < chunk.length;) {
         const newline = chunk.indexOf(10, cursor);
         const end = newline < 0 ? chunk.length : newline;
@@ -214,6 +226,11 @@ async function run({ id, goal, codexPath }) {
           stop('cancelled');
           return;
         }
+        if (spec) {
+          child.stdin.end();
+          recordEvent(db, id, 'test_started');
+          return;
+        }
         const scope = initial.mode === 'fix'
           ? 'Modify only the explicitly authorized files in this isolated candidate. Preserve all other changes. Do not commit or push.'
           : 'Perform a read-only engineering review in this Git worktree. Do not modify files.';
@@ -229,6 +246,16 @@ async function run({ id, goal, codexPath }) {
     clearInterval(monitor);
     clearTimeout(force);
     clearTimeout(late);
+    if (spec) {
+      evidence.finishedAt = new Date().toISOString();
+      // Keep the start of each stream so truncation retains the headers used for redaction.
+      for (const field of ['stdoutBytes', 'stderrBytes']) {
+        const truncated = evidence[field] > logLimit;
+        evidence[field === 'stdoutBytes' ? 'stdout' : 'stderr'] = {
+          excerpt: compactSummary(logs[field].toString('utf8')), truncated,
+        };
+      }
+    }
     if (!result) {
       save('unknown', evidence);
       return;
@@ -248,13 +275,14 @@ async function run({ id, goal, codexPath }) {
       evidence.processCleanup = 'no_child';
     }
     const latest = get.get(id);
-    const completed = code === 0 && evidence.sessionId && evidence.nativeTerminal === 'turn.completed' && !evidence.outputIncomplete;
+    const completed = code === 0 && !evidence.outputIncomplete
+      && (spec || (evidence.sessionId && evidence.nativeTerminal === 'turn.completed'));
     evidence.stopReason = stopReason ?? null;
     const final = !['group_absent', 'zombies_only', 'no_child'].includes(evidence.processCleanup) || stopReason === 'ownership_unknown' ? 'unknown'
       : latest?.stop || stopReason === 'cancelled' ? 'cancelled'
       : stopReason === 'timed_out' || Date.now() >= latest?.deadline ? 'timed_out'
-      : completed && !stopReason ? 'awaiting_review' : 'blocked';
-    save(final, evidence);
+      : completed && !stopReason ? (spec ? 'verified' : 'awaiting_review') : 'blocked';
+    save(spec ? recordManagedResult(db, initial, spec, codexPath, final, evidence) : final, evidence);
   } finally {
     db.close();
   }

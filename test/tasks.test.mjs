@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 const script = name => fileURLToPath(new URL(`../scripts/${name}.mjs`, import.meta.url));
 
-test('review is gated, idempotent, cancellable, and keeps bounded evidence across reconnects', { timeout: 15000 }, async () => {
+test('review and managed tests preserve authorization, evidence and recovery', { timeout: 30000 }, async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'agy-orchestrator-')));
   const project = join(directory, 'project');
   const codex = join(directory, 'fake-codex');
@@ -34,6 +34,12 @@ if (args.includes('--version')) return console.log('codex-cli test');
 if (args.includes('--help')) return console.log('--cd --sandbox --config --disable --json SESSION_ID');
 const fix = args.includes('default_permissions="agy-orchestrator-candidate"');
 if (args[0] === 'sandbox') {
+  const command = args.slice(args.indexOf('--') + 1);
+  if (command[0] === '/usr/bin/env') {
+    const child = require('node:child_process').spawn(command[0], command.slice(1), { stdio: 'inherit' });
+    child.on('exit', code => { process.exitCode = code ?? 1; });
+    return;
+  }
   const path = require('node:path');
   if (path.dirname(args.at(-1)) !== process.cwd()) {
     console.error('touch: Operation not permitted');
@@ -295,6 +301,72 @@ process.stdin.on('end', () => {
     assert.equal(cancel.stopRequested, true);
     assert.equal(stopped.status, 'stopped');
     assert.equal(readFileSync(original, 'utf8'), 'second user baseline\n');
+
+    const managed = await fix('managed', 'fix one file');
+    const register = source => configure('set-test', project, JSON.stringify({ argv: [process.execPath, '-e', source], inputs: ['lock.txt'] }));
+    const managedRequest = { taskId: managed.taskId, runTests: true, requestId: 'test-managed-01', diffVersion: '0'.repeat(64) };
+    assert.equal((await reopened.call('verify_candidate', managedRequest)).isError, true);
+    register('process.exit(7)');
+    assert.match((await reopened.call('verify_candidate', managedRequest)).content[0].text, /全部差异页/);
+    const binaryPath = join(managed.runDirectory, 'binary.dat');
+    writeFileSync(binaryPath, Buffer.from([0, 1, 2]));
+    const binary = await reopened.call('get_result', { taskId: managed.taskId, diff: true });
+    assert.equal(binary.reviewComplete, true);
+    assert.match((await reopened.call('verify_candidate', { ...managedRequest, diffVersion: binary.version })).content[0].text,
+      /二进制变更需要独立/);
+    rmSync(binaryPath);
+    const review = await reopened.call('get_result', { taskId: managed.taskId, diff: true });
+    assert.equal(review.reviewComplete, true);
+    managedRequest.diffVersion = review.version;
+    const fileOnly = await reopened.call('verify_candidate', { taskId: managed.taskId, file: 'fixture.txt', expectedText: 'fixed\n' });
+    assert.match((await reopened.call('apply_result', { taskId: managed.taskId, version: fileOnly.version })).content[0].text, /托管测试证据/);
+    const failed = await reopened.call('verify_candidate', managedRequest);
+    const failure = await waitFor(reopened, failed.taskId, 'blocked');
+    assert.equal(failure.evidence.exitCode, 7);
+    assert.equal((await reopened.call('get_result', { taskId: managed.taskId })).verification, 'unverified');
+
+    register('setTimeout(() => {}, 30000)');
+    const sleeping = await reopened.call('verify_candidate', { ...managedRequest, requestId: 'test-managed-02' });
+    await waitFor(reopened, sleeping.taskId, 'running');
+    assert.equal((await reopened.call('cancel_task', { taskId: sleeping.taskId })).state, 'stopping');
+    assert.equal((await waitFor(reopened, sleeping.taskId, 'cancelled')).evidence.stopReason, 'cancelled');
+
+    register("require('node:fs').writeFileSync('fixture.txt', 'changed by test')");
+    const mutated = await reopened.call('verify_candidate', { ...managedRequest, requestId: 'test-managed-03' });
+    const invalidated = await waitFor(reopened, mutated.taskId, 'blocked');
+    assert.equal(invalidated.evidence.exitCode, 0);
+    assert.match(invalidated.evidence.invalidated, /候选内容或验证输入已变化/);
+    writeFileSync(join(managed.runDirectory, 'fixture.txt'), 'fixed\n');
+
+    const passingCommand = "const s=require('node:fs').readFileSync('fixture.txt','utf8'); if (s !== 'fixed\\n') process.exit(2); console.log('api_key: sk-abcdefghijklmnop'); console.error('x'.repeat(5000));";
+    register(passingCommand);
+    const passing = { ...managedRequest, requestId: 'test-managed-04', file: 'fixture.txt', expectedText: 'fixed\n' };
+    const run = await reopened.call('verify_candidate', passing);
+    assert.equal((await reopened.call('verify_candidate', passing)).taskId, run.taskId);
+    assert.equal((await waitFor(reopened, run.taskId, 'verified')).evidence.exitCode, 0);
+    const verified = (await reopened.call('get_result', { taskId: managed.taskId })).verification;
+    assert.equal(verified.kind, 'managed_checks');
+    assert.equal(verified.diffVersion, review.version);
+    assert.deepEqual(verified.fileChecks, { status: 'passed', files: ['fixture.txt'] });
+    assert.equal(verified.commandChecks.directory, managed.runDirectory);
+    assert.equal(verified.commandChecks.argv[0], realpathSync(process.execPath));
+    assert.match(verified.commandChecks.stdout.excerpt, /\[REDACTED\]/);
+    assert.equal(verified.commandChecks.stderr.truncated, true);
+    assert.equal(verified.commandChecks.stderr.excerpt.length, 4096);
+    const managedApply = { taskId: managed.taskId, version: verified.version };
+    const input = join(managed.runDirectory, 'lock.txt');
+    const originalInput = readFileSync(input);
+    writeFileSync(input, 'changed after tests');
+    assert.match((await reopened.call('apply_result', managedApply)).content[0].text, /验证输入已变化/);
+    writeFileSync(input, originalInput);
+    register('process.exit(0)');
+    assert.match((await reopened.call('apply_result', managedApply)).content[0].text, /配置或环境已变化/);
+    register(passingCommand);
+    const recheck = await reopened.call('verify_candidate', { ...passing, requestId: 'test-managed-05' });
+    await waitFor(reopened, recheck.taskId, 'verified');
+    managedApply.version = (await reopened.call('get_result', { taskId: managed.taskId })).verification.version;
+    assert.equal((await reopened.call('apply_result', managedApply)).final, 'candidate_command_checks_passed');
+    assert.equal(readFileSync(original, 'utf8'), 'fixed\n');
 
     const revocation = await reopened.call('start_task', { requestId: 'revocation-01', goal: 'cancel this on disable' });
     await waitFor(reopened, revocation.taskId, 'running');

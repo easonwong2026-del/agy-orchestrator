@@ -3,8 +3,13 @@ import { closeSync, fchmodSync, fsyncSync, linkSync, openSync, readFileSync, rea
 import { dirname, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { captureBaseline, snapshot } from './baseline.mjs';
+import { reviewBinding } from './codex-review.mjs';
+import { taskDiff } from './diff.mjs';
+import { capabilities } from './doctor.mjs';
+import { reviewAuthorization, taskPlan } from './execution-plan.mjs';
 import { recordEvent } from './progress.mjs';
 import { gitOutput, projectRoot, settings } from './state.mjs';
+import { hash, registeredTest, reviewComplete, testEnvironment } from './validation.mjs';
 
 const budget = 8 * 1024 * 1024;
 const missing = { kind: 'missing' };
@@ -21,9 +26,10 @@ function sameOrigin(project, { head, headName }) {
 
 export function integrationResult(row) {
   if (!row) return null;
-  const { drift = [], remaining = [] } = JSON.parse(row.journal);
+  const { drift = [], remaining = [], tested = false } = JSON.parse(row.journal);
   return { integrationId: row.id, status: row.state, drift,
-    final: row.state === 'applied' ? (drift.length ? 'not_reverified' : 'candidate_file_checks_passed') : null, remaining };
+    final: row.state === 'applied' ? (drift.length ? 'not_reverified'
+      : tested ? 'candidate_command_checks_passed' : 'candidate_file_checks_passed') : null, remaining };
 }
 
 function same(a, b) {
@@ -101,6 +107,51 @@ function idle(db, project) {
     UNION ALL SELECT 1 FROM integrations WHERE project = ? AND state IN ('applying','needs_recovery') LIMIT 1`).get(project, project);
 }
 
+function checkedDiff(db, row, version) {
+  if (!version || !reviewComplete(db, row.id, version)) throw new Error('请先读取同一候选版本的全部差异页和文件清单页。');
+  const page = taskDiff(row, { version });
+  if (!page.complete) throw new Error('候选差异不可完整复核。');
+  return page;
+}
+
+export function checkManagedCandidate(db, row, spec, codexPath) {
+  const parent = getFix(db, row.project, row.parent_id);
+  const registration = registeredTest(db, row.project);
+  if (!registration || registration.revision !== spec.command.revision
+      || testEnvironment(parent, codexPath, registration) !== spec.environment) {
+    throw new Error('验证入口或环境已变化。');
+  }
+  const plan = candidatePlan(parent, spec.inputs);
+  if (plan.version !== spec.candidateVersion) throw new Error('候选内容或验证输入已变化。');
+  checkedDiff(db, parent, spec.diffVersion);
+  return plan;
+}
+
+export function recordManagedResult(db, row, spec, codexPath, stage, evidence) {
+  return atomic(db, () => {
+    const current = db.prepare('SELECT state, stop FROM tasks WHERE id = ?').get(row.id);
+    if (stage !== 'verified') return stage;
+    if (current?.stop || current?.state !== 'running') return 'cancelled';
+    try {
+      checkManagedCandidate(db, row, spec, codexPath);
+    } catch (error) {
+      evidence.invalidated = error.message;
+      return 'blocked';
+    }
+    const verification = {
+      status: 'passed', kind: 'managed_checks',
+      version: hash([spec.candidateVersion, spec.diffVersion, spec.environment, row.id]),
+      candidateVersion: spec.candidateVersion, diffVersion: spec.diffVersion, inputs: spec.inputs,
+      fileChecks: spec.fileChecks, commandChecks: { ...evidence, taskId: row.id, environment: spec.environment,
+        registrationRevision: spec.command.revision, candidateVersion: spec.candidateVersion },
+    };
+    db.prepare('UPDATE tasks SET verification = ? WHERE id = ?').run(JSON.stringify(verification), row.parent_id);
+    recordEvent(db, row.parent_id, 'candidate_verified');
+    evidence.verificationVersion = verification.version;
+    return 'verified';
+  });
+}
+
 function workingDiff(row, plan, inputs, strict) {
   const source = captureBaseline(row.project);
   if (source.head !== plan.baseline.head || source.headName !== plan.baseline.headName) throw new Error('源工作树的 HEAD 或分支已经变化。');
@@ -165,36 +216,90 @@ function validateChecks(checks, inputs) {
   }
 }
 
-export function integrationTools(state) {
+function verifyFileExpectations(plan, checks) {
+  if (plan.changes.length !== Object.keys(checks).length || plan.changes.some(({ name, after }) =>
+    !Object.hasOwn(checks, name) || checks[name] !== (after.fingerprint ?? null))) {
+    throw new Error('候选实际变化与预期文件及内容摘要不一致。');
+  }
+  return plan.changes.map(({ name }) => name);
+}
+
+function reserveVerification(db, { project, taskId, checks, inputs, diffVersion, requestId, owner }) {
+  if (!/^[a-zA-Z0-9_-]{8,100}$/.test(requestId ?? '') || !/^[a-f0-9]{64}$/.test(diffVersion ?? '')) {
+    throw new Error('托管验证需要有效的 requestId 和审查 diffVersion。');
+  }
+  const digest = hash([taskId, diffVersion, inputs, checks ? Object.entries(checks).sort() : null]);
+  const previous = db.prepare('SELECT id, mode, digest FROM tasks WHERE project = ? AND request_id = ?').get(project, requestId);
+  if (previous) {
+    if (previous.mode !== 'verify' || previous.digest !== digest) throw new Error('requestId 已用于不同的任务或验证。');
+    return { id: previous.id };
+  }
+  const active = db.prepare("SELECT COUNT(*) AS count FROM tasks WHERE state IN ('preparing','running','stopping','unknown')").get();
+  if (active.count >= 2 || !idle(db, project)) throw new Error('工作树仍有活动任务、回写待恢复，或已达到并发上限。');
+  const row = getFix(db, project, taskId);
+  const command = registeredTest(db, project);
+  if (!command) throw new Error('本项目尚未登记托管验证命令。');
+  const codex = capabilities().codex;
+  if (!reviewAuthorization(settings(db, project), codex) || codex.version !== row.codex_version
+      || !row.binding || reviewBinding(project, row.run_directory, codex.path) !== row.binding) {
+    throw new Error('候选授权或原 Codex 配置绑定已变化。');
+  }
+  if (checkedDiff(db, row, diffVersion).binaryChanges && !checks) {
+    throw new Error('二进制变更需要独立的文件内容核验。');
+  }
+  for (const name of command.inputs) {
+    if (snapshot(row.run_directory, name, budget).kind !== 'file') throw new Error(`登记的验证输入缺失或不是普通文件：${name}`);
+  }
+  const allInputs = [...new Set([...inputs, ...command.inputs])].sort();
+  const plan = candidatePlan(row, allInputs);
+  const id = randomUUID();
+  const spec = {
+    command, diffVersion, inputs: allInputs, candidateVersion: plan.version,
+    environment: testEnvironment(row, codex.path, command),
+    fileChecks: checks ? { status: 'passed', files: verifyFileExpectations(plan, checks) } : null,
+  };
+  db.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state, workspace,
+    parent_id, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan, verification_spec)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', 'candidate', ?, ?, ?, ?, ?, ?, 'verify', '托管验证', ?, ?)`)
+    .run(id, project, requestId, digest, owner, row.revision, codex.version, Math.min(row.workflow_deadline, Date.now() + 20 * 60 * 1000),
+      taskId, row.binding, row.run_directory, row.baseline_head, row.workflow_id, row.workflow_deadline,
+      JSON.stringify({ ...taskPlan(row), mode: 'verify' }), JSON.stringify(spec));
+  db.prepare('UPDATE tasks SET verification = NULL WHERE id = ?').run(taskId);
+  return { id, codexPath: codex.path };
+}
+
+export function integrationTools(state, { owner, launchWorker, view }) {
   const projectTask = { project: { type: 'string' }, taskId: { type: 'string' } };
   const tool = (description, properties, required, run) => ({ description,
     inputSchema: { type: 'object', properties, required, additionalProperties: false }, run });
   const taskArgs = ['project', 'taskId'];
-  function verify({ project: path, taskId, checks, file, expectedText, inputs = [] }) {
+  function verify({ project: path, taskId, checks, file, expectedText, inputs = [], runTests = false, diffVersion, requestId }) {
     if (file !== undefined || expectedText !== undefined) {
       if (checks !== undefined || typeof file !== 'string' || typeof expectedText !== 'string' || Buffer.byteLength(expectedText) > budget) {
         throw new Error('单文件内容核验需要 file 和 expectedText。');
       }
       checks = { [file]: sha(expectedText) };
     }
-    validateChecks(checks, inputs);
+    if (checks !== undefined || !runTests) validateChecks(checks, inputs);
+    else if (inputs.length > 64 || inputs.some(value => typeof value !== 'string')) throw new Error('验证输入无效。');
     inputs = [...new Set(inputs)].sort();
     const db = state();
     const project = projectRoot(path);
-    return atomic(db, () => {
+    const result = atomic(db, () => {
+      if (runTests) return reserveVerification(db, { project, taskId, checks, inputs, diffVersion, requestId, owner });
+      if (requestId !== undefined || diffVersion !== undefined) throw new Error('托管验证参数须与 runTests 一起使用。');
       if (!idle(db, project)) throw new Error('工作树仍有活动任务或回写待恢复。');
       const row = getFix(db, project, taskId);
       const plan = candidatePlan(row, inputs);
-      if (plan.changes.length !== Object.keys(checks).length || plan.changes.some(({ name, after }) =>
-        !Object.hasOwn(checks, name) || checks[name] !== (after.fingerprint ?? null))) {
-        throw new Error('候选实际变化与预期文件及内容摘要不一致。');
-      }
       const verification = { status: 'passed', kind: 'file_checks', version: plan.version, inputs,
-        files: plan.changes.map(({ name }) => name) };
+        files: verifyFileExpectations(plan, checks) };
       db.prepare('UPDATE tasks SET verification = ? WHERE id = ?').run(JSON.stringify(verification), taskId);
       recordEvent(db, taskId, 'candidate_verified');
       return verification;
     });
+    if (!runTests) return result;
+    if (result.codexPath) launchWorker(result.id, result.codexPath);
+    return view(db.prepare('SELECT * FROM tasks WHERE id = ?').get(result.id));
   }
 
   async function apply({ project: path, taskId, version, strict = false }) {
@@ -207,9 +312,23 @@ export function integrationTools(state) {
       if (!idle(db, project)) throw new Error('工作树仍有活动任务或回写待恢复。');
       const row = getFix(db, project, taskId);
       const verification = row.verification && JSON.parse(row.verification);
-      if (verification?.version !== version) throw new Error('候选缺少该版本的通过记录。');
+      if (verification?.status !== 'passed' || verification.version !== version) throw new Error('候选缺少该版本的通过记录。');
       const plan = candidatePlan(row, verification.inputs);
-      if (plan.version !== version) throw new Error('候选内容或验证输入已变化，需要重新验证。');
+      const managed = verification.kind === 'managed_checks';
+      if (plan.version !== (managed ? verification.candidateVersion : version)) {
+        throw new Error('候选内容或验证输入已变化，需要重新验证。');
+      }
+      const registration = registeredTest(db, project);
+      if (registration && !managed) throw new Error('项目已登记验证命令，此候选需要托管测试证据。');
+      if (managed) {
+        const codex = capabilities().codex;
+        const stage = db.prepare('SELECT state, parent_id FROM tasks WHERE id = ?').get(verification.commandChecks.taskId);
+        if (stage?.state !== 'verified' || stage.parent_id !== taskId || !registration
+            || testEnvironment(row, codex.path, registration) !== verification.commandChecks.environment) {
+          throw new Error('托管验证进程、配置或环境已变化，需要重新验证。');
+        }
+        checkedDiff(db, row, verification.diffVersion);
+      }
       const drift = workingDiff(row, plan, verification.inputs, strict);
       let remaining = budget;
       const files = plan.changes.map(({ name, before, after }) => {
@@ -223,7 +342,8 @@ export function integrationTools(state) {
         return { name, before: image(actual), after: image(after, mode), index: before.index };
       });
       const id = randomUUID();
-      const journal = { head: plan.baseline.head, headName: plan.baseline.headName, files, drift, cursor: 0 };
+      const journal = { head: plan.baseline.head, headName: plan.baseline.headName, files, drift, cursor: 0, tested: managed,
+        ...(managed && { testRevision: registration.revision }) };
       db.prepare("INSERT INTO integrations VALUES (?, ?, ?, ?, ?, 'applying', ?)")
         .run(id, taskId, project, version, process.pid, JSON.stringify(journal));
       recordEvent(db, taskId, 'applying');
@@ -232,7 +352,12 @@ export function integrationTools(state) {
     if (op.prior) return op.prior;
     const { id, journal } = op;
     const save = db.prepare('UPDATE integrations SET state = ?, journal = ? WHERE id = ?');
-    const allowed = () => getFix(db, project, taskId);
+    const allowed = () => {
+      getFix(db, project, taskId);
+      if (journal.tested && registeredTest(db, project)?.revision !== journal.testRevision) {
+        throw new Error('托管测试登记在回写期间发生变化。');
+      }
+    };
     try {
       for (const file of journal.files) {
         await setImmediate();
@@ -298,9 +423,10 @@ export function integrationTools(state) {
   }
 
   return {
-    verify_candidate: tool('Compare candidate changes with an independently supplied SHA-256 map or a single file and expected text.', {
+    verify_candidate: tool('Check independently supplied file expectations or start the registered managed test using runTests, diffVersion and a stable requestId. Read the returned taskId for actual exit evidence.', {
       ...projectTask, checks: { type: 'object', additionalProperties: { type: ['string', 'null'] } }, inputs: { type: 'array', items: { type: 'string' } },
       file: { type: 'string' }, expectedText: { type: 'string' },
+      runTests: { type: 'boolean' }, diffVersion: { type: 'string' }, requestId: { type: 'string' },
     }, taskArgs, verify),
     apply_result: tool('Apply a verified candidate version to the main worktree while preserving its Git index.', {
       ...projectTask, version: { type: 'string' }, strict: { type: 'boolean' },
