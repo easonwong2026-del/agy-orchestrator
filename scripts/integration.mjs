@@ -10,6 +10,7 @@ import { reviewAuthorization, taskPlan } from './execution-plan.mjs';
 import { recordEvent } from './progress.mjs';
 import { gitOutput, projectRoot, settings } from './state.mjs';
 import { hash, registeredTest, reviewComplete, testEnvironment } from './validation.mjs';
+import { checkParents, directoryPlan, prepareParents, recoverDirectories } from './writeback-directories.mjs';
 
 const budget = 8 * 1024 * 1024;
 const missing = { kind: 'missing' };
@@ -184,7 +185,8 @@ function workingDiff(row, plan, inputs, strict) {
   return drift;
 }
 
-function safeDestination(project, name) {
+function safeDestination(project, name, parents) {
+  checkParents(project, name, parents);
   const path = join(project, name);
   if (realpathSync(dirname(path)) !== dirname(path)) throw new Error(`写入路径存在符号链接或父目录已变化：${name}`);
   return path;
@@ -194,8 +196,8 @@ function image(state, mode = state.mode) {
   return { kind: state.kind, fingerprint: state.fingerprint, mode, bytes: state.bytes?.toString('base64') };
 }
 
-function writeFile(project, name, before, after) {
-  const path = safeDestination(project, name);
+function writeFile(project, name, before, after, parents) {
+  const path = safeDestination(project, name, parents);
   const check = () => {
     const actual = snapshot(project, name, budget);
     if (!same(actual, before) || actual.mode !== before.mode) throw new Error(`写入前发现外部修改：${name}`);
@@ -214,10 +216,11 @@ function writeFile(project, name, before, after) {
       fsyncSync(descriptor);
     } finally { closeSync(descriptor); }
     check();
-    safeDestination(project, name);
+    safeDestination(project, name, parents);
     if (before.kind === 'missing') linkSync(temporary, path);
     else renameSync(temporary, path);
   } finally {
+    safeDestination(project, name, parents);
     try { unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
 }
@@ -346,9 +349,9 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       }
       if (row.apply_approval !== version) throw new Error('请先在本机授权此候选版本回写。');
       const drift = workingDiff(row, plan, verification.inputs, strict);
+      const directories = directoryPlan(project, plan.changes);
       let remaining = budget;
       const files = plan.changes.map(({ name, before, after }) => {
-        safeDestination(project, name);
         const actual = snapshot(project, name, remaining);
         remaining -= (actual.bytes?.length ?? 0) + (after.bytes?.length ?? 0);
         if (remaining < 0 || !same(actual, before) || before.index !== indexEntry(project, name)) {
@@ -358,7 +361,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         return { name, before: image(actual), after: image(after, mode), index: before.index };
       });
       const id = randomUUID();
-      const journal = { head: plan.baseline.head, headName: plan.baseline.headName, files, drift, cursor: 0, tested: managed,
+      const journal = { head: plan.baseline.head, headName: plan.baseline.headName, files, directories, drift, cursor: 0, tested: managed,
         authorization: 'local_operator',
         ...(managed && { testRevision: registration.revision }) };
       db.prepare("INSERT INTO integrations VALUES (?, ?, ?, ?, ?, 'applying', ?)")
@@ -369,6 +372,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
     });
     if (op.prior) return op.prior;
     const { id, journal } = op;
+    const parents = new Map(journal.directories.map(entry => [entry.name, entry]));
     const save = db.prepare('UPDATE integrations SET state = ?, journal = ? WHERE id = ?');
     const allowed = () => {
       const row = getFix(db, project, taskId);
@@ -378,21 +382,24 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       }
     };
     try {
+      const saveProgress = () => save.run('applying', JSON.stringify(journal), id);
       for (const file of journal.files) {
         await setImmediate();
         allowed();
         if (!sameOrigin(project, journal) || indexEntry(project, file.name) !== file.index) {
           throw new Error('源工作树的 HEAD 或相关暂存状态已变化。');
         }
+        prepareParents(project, file.name, parents, saveProgress);
         journal.cursor += 1;
-        save.run('applying', JSON.stringify(journal), id);
-        writeFile(project, file.name, file.before, file.after);
+        saveProgress();
+        writeFile(project, file.name, file.before, file.after, parents);
       }
       await setImmediate();
       atomic(db, () => {
         allowed();
         if (!sameOrigin(project, journal)) throw new Error('源工作树的 HEAD 或分支已变化。');
         for (const file of journal.files) {
+          checkParents(project, file.name, parents);
           const result = snapshot(project, file.name, budget);
           if (!same(result, file.after) || result.mode !== file.after.mode || indexEntry(project, file.name) !== file.index) {
             throw new Error(`回写后发现外部改动：${file.name}`);
@@ -403,7 +410,8 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       });
       return integrationResult({ id, state: 'applied', journal: JSON.stringify(journal) });
     } catch (error) {
-      const status = journal.cursor ? 'needs_recovery' : 'stopped';
+      const hasDirectoryIntent = journal.directories.some(entry => ['creating', 'created'].includes(entry.state));
+      const status = journal.cursor || hasDirectoryIntent ? 'needs_recovery' : 'stopped';
       save.run(status, JSON.stringify(journal), id);
       recordEvent(db, taskId, status);
       return { integrationId: id, status, detail: error.message };
@@ -425,15 +433,16 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       if (!sameOrigin(project, journal)) {
         throw new Error('源 HEAD 或分支已变化，保留回写记录供处理。');
       }
+      const parents = new Map((journal.directories ?? []).map(entry => [entry.name, entry]));
       const remaining = [];
       for (const file of journal.files.slice(0, journal.cursor).reverse()) {
         try {
-          safeDestination(project, file.name);
           const current = snapshot(project, file.name, budget);
           if (same(current, file.before) && current.mode === file.before.mode) continue;
-          writeFile(project, file.name, file.after, file.before);
+          writeFile(project, file.name, file.after, file.before, parents);
         } catch { remaining.push(file.name); }
       }
+      remaining.push(...recoverDirectories(project, parents));
       const status = remaining.length ? 'needs_recovery' : 'recovered';
       db.prepare('UPDATE integrations SET state = ?, journal = ? WHERE id = ?').run(status, JSON.stringify({ ...journal, remaining }), integrationId);
       recordEvent(db, row.task_id, status);

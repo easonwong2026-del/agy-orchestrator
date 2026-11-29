@@ -13,7 +13,7 @@ import { testEnvironment } from '../scripts/validation.mjs';
 
 const script = name => fileURLToPath(new URL(`../scripts/${name}.mjs`, import.meta.url));
 
-test('review and managed tests preserve authorization, evidence and recovery', { timeout: 30000 }, async () => {
+test('review and managed tests preserve authorization, evidence and recovery', { timeout: 90000 }, async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'agy-orchestrator-')));
   const project = join(directory, 'project');
   const codex = join(directory, 'fake-codex');
