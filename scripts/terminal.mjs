@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node-pty';
 import { executable } from './doctor.mjs';
-import { requireCodex } from './execution-plan.mjs';
+import { backendInput, requireCodex } from './execution-plan.mjs';
 import { projectRoot } from './state.mjs';
 import { dashboard, effectivePlan, projectSettings } from './tasks.mjs';
 
@@ -192,7 +192,7 @@ export const terminalTools = {
     clis: Object.entries(programs).map(([id, label]) => ({ id, label, installed: Boolean(executable(id)), supported: id === 'codex' })),
   })),
   terminal_open: appTool('Attach the CLI panel to a local pseudoterminal.', {
-    access: str, project: str, cli: str, start: { type: 'boolean' }, ...size,
+    access: str, project: str, cli: backendInput, start: { type: 'boolean' }, ...size,
   }, ['access', 'project', 'cli', 'start'], withAccess(open)),
   terminal_io: appTool('Exchange local terminal input, output and dimensions with the CLI panel.', {
     access: str, id: str, cursor: num, input: str, ...size,

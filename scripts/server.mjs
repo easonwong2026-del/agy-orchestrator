@@ -63,7 +63,8 @@ async function dispatch(method, params = {}) {
       const props = inputSchema.properties ?? {};
       if (typeof args !== 'object' || Array.isArray(args)
           || Object.keys(args).some(key => !Object.hasOwn(props, key)
-            || (Array.isArray(args[key]) ? 'array' : typeof args[key]) !== props[key].type)
+            || (Array.isArray(args[key]) ? 'array' : typeof args[key]) !== props[key].type
+            || (props[key].enum && !props[key].enum.includes(args[key])))
           || inputSchema.required?.some(key => !Object.hasOwn(args, key))) {
         throw new Error('工具参数与输入定义不符。');
       }

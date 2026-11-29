@@ -54,6 +54,7 @@ process.stdin.on('data', input => {
   const { access } = options;
   const params = { access, project, cli: 'codex', cols: 80, rows: 24 };
   assert((await call('terminal_open', { ...params, access: 'invalid', start: true })).isError);
+  assert.match((await call('terminal_open', { ...params, cli: '', start: true })).content[0].text, /工具参数/);
   assert.deepEqual(await terminal('terminal_open', { ...params, start: false }), {});
   const { id } = await terminal('terminal_open', { ...params, start: true });
   let cursor = 0;
