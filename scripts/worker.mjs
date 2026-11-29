@@ -3,6 +3,7 @@ import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { prepareCandidate } from './candidate.mjs';
 import { candidateSandboxArgs, candidateWriteVerified, reviewArgs, reviewBinding, sessionIdPattern } from './codex-review.mjs';
 import { checkManagedCandidate, recordManagedResult } from './integration.mjs';
+import { releaseControl, retainControl } from './control.mjs';
 import { claimSend, markConfirmed } from './dispatch.mjs';
 import { groupState, recordEvent } from './progress.mjs';
 import { gitOutput, openState } from './state.mjs';
@@ -22,7 +23,7 @@ function compactSummary(text) {
     .slice(0, 4096);
 }
 
-async function run({ id, goal, codexPath }) {
+async function run({ id, goal, codexPath, controlVersion = null }) {
   const db = openState();
   const get = db.prepare(`SELECT id, parent_id, project, workspace, state, stop, deadline, run_directory, baseline_head,
     binding, session_target, mode, verification_spec FROM tasks WHERE id = ?`);
@@ -299,6 +300,15 @@ async function run({ id, goal, codexPath }) {
       : completed && !stopReason ? (spec ? 'verified' : 'awaiting_review') : 'blocked';
     save(spec ? recordManagedResult(db, initial, spec, codexPath, final, evidence) : final, evidence);
   } finally {
+    try {
+      const row = db.prepare('SELECT project, state FROM tasks WHERE id = ?').get(id);
+      if (row && controlVersion) {
+        if (row.state === 'unknown') retainControl(db, { project: row.project, ref: id, version: controlVersion });
+        else releaseControl(db, { project: row.project, ref: id, version: controlVersion });
+      }
+    } catch {
+      console.error('无法释放任务控制权。');
+    }
     db.close();
   }
 }

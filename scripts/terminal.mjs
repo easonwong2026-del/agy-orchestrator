@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node-pty';
+import { claimControl, releaseControl } from './control.mjs';
 import { acknowledgeDispatch, claimSend, createDispatch, digestOf, markDispatchState, markUnknown, planOf, setUiState } from './dispatch.mjs';
 import { executable } from './doctor.mjs';
 import { backendInput, requireCodex } from './execution-plan.mjs';
@@ -65,9 +66,17 @@ function launch(project, cli, size, initialPrompt) {
   pty.onExit(({ exitCode, signal }) => {
     session.exitCode = exitCode;
     session.signal = signal ?? null;
+    if (session.control) releaseControl(state(), { project, ref: session.id, version: session.control });
+    session.control = null;
   });
   sessions.set(key, session);
   return { id: session.id, replayTo: 0 };
+}
+
+function holdControl(project, dispatchId) {
+  const held = claimControl(state(), { project, kind: 'terminal', ref: dispatchId, owner: process.pid });
+  if (!held.claimed) throw new Error(`工作树已有活动占用：${held.current.kind}。`);
+  return held.record.version;
 }
 
 function findSession(id) {
@@ -113,6 +122,15 @@ export function openTerminal({ project: path, cli: requestedBackend, goal, reque
     if (initialPrompt && !claimSend(state(), record.id)) {
       return { project, cli, requestId, dispatchId: record.id, dispatchState: 'maybe_sent',
         executionPlan: planSnapshot, state: 'started', message: '该请求已在其他调用中领取发送资格，未重复启动。' };
+    }
+    if (initialPrompt) {
+      try {
+        session ??= sessions.get(key);
+        if (!session.control) session.control = holdControl(project, session.id);
+      } catch (error) {
+        markUnknown(state(), record.id);
+        throw error;
+      }
     }
     try {
       launch(project, cli, { cols: 100, rows: 32 }, initialPrompt ? text : undefined);
@@ -172,6 +190,7 @@ function handlePending({ id, dispatchId, action, bracketed }) {
     }
     // Only the claimant may write; a failed write leaves an uncertain dispatch behind.
     if (!claimSend(state(), next.dispatchId)) throw new Error('该任务已领取发送资格，不能再次粘贴。');
+    if (!session.control) session.control = holdControl(session.project, session.id);
     setUiState(state(), next.dispatchId, 'pasted');
     try {
       // Bracketed paste keeps line breaks inside the editor. Without it, paste one line without Enter.

@@ -22,7 +22,7 @@ test('v6 data survives migration and execution preferences follow the real workt
   symlinkSync(project, alias);
 
   const old = openState();
-  old.exec(`DROP TABLE dispatches; DROP TABLE semantic_reviews; DROP TABLE execution_preferences; DROP TABLE test_registrations; DROP TABLE candidate_reviews;
+  old.exec(`DROP TABLE control; DROP TABLE dispatches; DROP TABLE semantic_reviews; DROP TABLE execution_preferences; DROP TABLE test_registrations; DROP TABLE candidate_reviews;
     ALTER TABLE tasks DROP COLUMN execution_plan; ALTER TABLE tasks DROP COLUMN verification_spec;
     ALTER TABLE tasks DROP COLUMN requires_managed; ALTER TABLE tasks DROP COLUMN apply_approval; PRAGMA user_version = 6`);
   old.prepare('INSERT INTO projects (project, enabled, revision, review_path, review_version, fix_enabled) VALUES (?, 1, 9, ?, ?, 1)')
@@ -32,7 +32,7 @@ test('v6 data survives migration and execution preferences follow the real workt
   old.close();
   const db = openState();
   t.after(() => db.close());
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 12);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 13);
   const grants = settings(db, project);
   assert.equal(grants.version, 9);
   assert.equal(grants.fixEnabled, true);

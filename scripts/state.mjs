@@ -194,6 +194,23 @@ export function openState() {
     if (user_version < 12) {
       db.exec('ALTER TABLE dispatches ADD COLUMN plan TEXT; PRAGMA user_version = 12;');
     }
+    if (user_version < 13) {
+      db.exec(`
+        CREATE TABLE control (
+          scope TEXT PRIMARY KEY,
+          project TEXT NOT NULL,
+          candidate TEXT,
+          kind TEXT NOT NULL CHECK (kind IN ('runner', 'verify', 'apply', 'terminal', 'manual')),
+          ref TEXT NOT NULL,
+          owner TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('held', 'unknown')),
+          acquired_at INTEGER NOT NULL,
+          heartbeat_at INTEGER NOT NULL
+        );
+        PRAGMA user_version = 13;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');

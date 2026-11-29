@@ -3,6 +3,7 @@ import { closeSync, fchmodSync, fsyncSync, linkSync, openSync, readFileSync, rea
 import { dirname, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { captureBaseline, snapshot } from './baseline.mjs';
+import { claimControl, releaseControl, retainControl } from './control.mjs';
 import { reviewBinding } from './codex-review.mjs';
 import { taskDiff } from './diff.mjs';
 import { capabilities } from './doctor.mjs';
@@ -282,10 +283,13 @@ function reserveVerification(db, { project, taskId, checks, inputs, diffVersion,
   const allInputs = [...new Set([...inputs, ...command.inputs])].sort();
   const plan = candidatePlan(row, allInputs);
   const id = randomUUID();
+  const held = claimControl(db, { project, kind: 'verify', ref: id, owner }, true);
+  if (!held.claimed) throw new Error(`工作树已有活动占用：${held.current.kind}。`);
   const spec = {
     command, diffVersion, inputs: allInputs, candidateVersion: plan.version,
     environment: testEnvironment(row, codex.path, command),
     fileChecks: checks ? { status: 'passed', files: verifyFileExpectations(plan, checks) } : null,
+    controlVersion: held.record.version,
   };
   db.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state, workspace,
     parent_id, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan, verification_spec)
@@ -294,7 +298,7 @@ function reserveVerification(db, { project, taskId, checks, inputs, diffVersion,
       taskId, row.binding, row.run_directory, row.baseline_head, row.workflow_id, row.workflow_deadline,
       JSON.stringify({ ...taskPlan(row), mode: 'verify' }), JSON.stringify(spec));
   db.prepare('UPDATE tasks SET requires_managed = 1, verification = NULL, apply_approval = NULL WHERE id = ?').run(taskId);
-  return { id, codexPath: codex.path };
+  return { id, codexPath: codex.path, controlVersion: held.record.version };
 }
 
 export function integrationTools(state, { owner, launchWorker, view }) {
@@ -329,7 +333,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       return verification;
     });
     if (!runTests) return result;
-    if (result.codexPath) launchWorker(result.id, result.codexPath);
+    if (result.codexPath) launchWorker(result.id, result.codexPath, undefined, result.controlVersion);
     return view(db.prepare('SELECT * FROM tasks WHERE id = ?').get(result.id));
   }
 
@@ -377,7 +381,10 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         return { name, before: image(actual), after: image(after, mode), index: before.index };
       });
       const id = randomUUID();
+      const held = claimControl(db, { project, kind: 'apply', ref: id, owner: process.pid }, true);
+      if (!held.claimed) throw new Error(`工作树已有活动占用：${held.current.kind}。`);
       const journal = { head: plan.baseline.head, headName: plan.baseline.headName, files, directories, drift, cursor: 0, tested: managed,
+        controlVersion: held.record.version,
         authorization: 'local_operator',
         ...(managed && { testRevision: registration.revision }) };
       const consumed = db.prepare('UPDATE semantic_reviews SET consumed = 1 WHERE id = ? AND consumed = 0').run(review.id);
@@ -425,6 +432,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         }
         save.run('applied', JSON.stringify(journal), id);
         recordEvent(db, taskId, 'applied');
+        releaseControl(db, { project, ref: id, version: journal.controlVersion }, true);
       });
       return integrationResult({ id, state: 'applied', journal: JSON.stringify(journal) });
     } catch (error) {
@@ -432,6 +440,8 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       const status = journal.cursor || hasDirectoryIntent ? 'needs_recovery' : 'stopped';
       save.run(status, JSON.stringify(journal), id);
       recordEvent(db, taskId, status);
+      if (status === 'needs_recovery') retainControl(db, { project, ref: id, version: journal.controlVersion });
+      else releaseControl(db, { project, ref: id, version: journal.controlVersion });
       return { integrationId: id, status, detail: error.message };
     }
   }
@@ -464,6 +474,9 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       const status = remaining.length ? 'needs_recovery' : 'recovered';
       db.prepare('UPDATE integrations SET state = ?, journal = ? WHERE id = ?').run(status, JSON.stringify({ ...journal, remaining }), integrationId);
       recordEvent(db, row.task_id, status);
+      if (status === 'recovered' && journal.controlVersion) {
+        releaseControl(db, { project, ref: integrationId, version: journal.controlVersion }, true);
+      }
       return { integrationId, status, remaining };
     });
   }
