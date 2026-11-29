@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node-pty';
 import { executable } from './doctor.mjs';
+import { requireCodex } from './execution-plan.mjs';
 import { projectRoot } from './state.mjs';
-import { dashboard } from './tasks.mjs';
+import { dashboard, effectivePlan, projectSettings } from './tasks.mjs';
 
 const access = randomUUID();
 const sessions = new Map();
@@ -24,11 +25,12 @@ function dimensions({ cols, rows }) {
 }
 
 function open({ project, cli, start, ...size }) {
-  if (!Object.hasOwn(programs, cli) || !projects().includes(project)) throw new Error('请选择已启用的工作树和 CLI。');
+  if (!Object.hasOwn(programs, cli) || !projectSettings(project).enabled) throw new Error('请选择已启用的工作树和 CLI。');
   const key = sessionKey(project, cli);
   const existing = sessions.get(key);
   if (existing && (!start || existing.exitCode === null)) return { id: existing.id, replayTo: existing.end };
   if (!start) return {};
+  requireCodex(cli);
   return launch(project, cli, size);
 }
 
@@ -52,7 +54,7 @@ function launch(project, cli, size, initialPrompt) {
     cwd: project, cols, rows, name: 'xterm-256color',
     env: { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' },
   });
-  const session = { id: randomUUID(), pty, cols, rows, output: '', end: 0, exitCode: null, signal: null,
+  const session = { id: randomUUID(), project, pty, cols, rows, output: '', end: 0, exitCode: null, signal: null,
     pending: existing?.pending ?? [] };
   pty.onData(data => {
     session.end += data.length;
@@ -72,29 +74,35 @@ function findSession(id) {
   return session;
 }
 
-export function openTerminal({ project: path, cli = 'codex', goal, requestId }) {
+export function openTerminal({ project: path, cli: requestedBackend, goal, requestId }) {
   if (goal === undefined) {
     if (requestId !== undefined) throw new Error('派活需要提供 goal。');
-    return { ...(path && { project: path, cli }), message: '在 CLI 终端面板选择工作树和 CLI。' };
+    const project = path === undefined ? undefined : projectRoot(path);
+    return { ...(project && { project, cli: effectivePlan(project, requestedBackend).backend }),
+      message: '在 CLI 终端面板选择工作树和 CLI。' };
   }
-  if (!Object.hasOwn(programs, cli) || !path) throw new Error('派活需要指定工作树和受支持的 CLI。');
+  if (!path) throw new Error('派活需要指定工作树。');
   const project = projectRoot(path);
-  if (!projects().includes(project)) throw new Error('该工作树尚未启用。');
   if (!/^[a-zA-Z0-9_-]{8,100}$/.test(requestId ?? '')) throw new Error('请提供有效的 requestId。');
   const prompt = goal.replace(/\r\n?/g, '\n').trim();
   if (!prompt || prompt.length > 8000 || /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(prompt)) {
     throw new Error('任务须为 1–8000 字的普通文本。');
   }
-  const receiptKey = JSON.stringify([project, cli, requestId]);
+  const receiptKey = JSON.stringify([project, requestId]);
   const digest = createHash('sha256').update(prompt).digest('hex');
   const previous = submissions.get(receiptKey);
   if (previous) {
-    if (previous.digest !== digest) throw new Error('该 requestId 已用于其他任务。');
+    if (previous.digest !== digest || previous.requestedBackend !== requestedBackend) throw new Error('该 requestId 已用于其他任务。');
     return previous.result;
   }
+  const profile = projectSettings(project);
+  if (!profile.enabled) throw new Error('该工作树尚未启用。');
+  const plan = effectivePlan(project, requestedBackend);
+  const cli = plan.backend;
+  requireCodex(cli);
   const key = sessionKey(project, cli);
   let session = sessions.get(key);
-  const initialPrompt = cli === 'codex' && (!session || session.exitCode !== null) && !session?.pending.length;
+  const initialPrompt = (!session || session.exitCode !== null) && !session?.pending.length;
   const text = `任务来自 Antigravity。\n\n${prompt}`;
   if (!session || session.exitCode !== null) {
     launch(project, cli, { cols: 100, rows: 32 }, initialPrompt ? text : undefined);
@@ -103,11 +111,12 @@ export function openTerminal({ project: path, cli = 'codex', goal, requestId }) 
   if (!initialPrompt && session.pending.length >= 8) throw new Error('该终端的待发送任务已满。');
   const result = {
     project, cli, requestId, state: initialPrompt ? 'started' : 'queued',
+    executionPlan: { ...plan, mode: 'interactive', authorization: { source: 'project_enabled', revision: profile.version } },
     message: initialPrompt ? '已在 CLI 终端启动任务。请在面板查看运行。' : '任务已送达 CLI 终端。请在提示词输入区就绪后粘贴并提交。',
   };
   if (!initialPrompt) session.pending.push({ id: randomUUID(), text, result });
   if (submissions.size >= 128) submissions.delete(submissions.keys().next().value);
-  submissions.set(receiptKey, { digest, result });
+  submissions.set(receiptKey, { digest, requestedBackend, result });
   return result;
 }
 
@@ -143,6 +152,10 @@ function handlePending({ id, dispatchId, action, bracketed }) {
   if (!next || next.id !== dispatchId) throw new Error('这项任务已处理，请查看下一项。');
   if (action === 'paste') {
     if (session.exitCode !== null) throw new Error('请先重新启动 CLI。');
+    const profile = projectSettings(session.project);
+    if (!profile.enabled || profile.version !== next.result.executionPlan.authorization.revision) {
+      throw new Error('项目授权已变化，请移除这项待提交任务后重新派发。');
+    }
     // Bracketed paste keeps line breaks inside the editor. Without it, paste one line without Enter.
     session.pty.write(bracketed
       ? `\x1b[200~${next.text.replaceAll('\n', '\r')}\x1b[201~`
@@ -176,7 +189,7 @@ function appTool(description, properties, required, run) {
 export const terminalTools = {
   terminal_options: appTool('List local terminals for the CLI panel.', {}, [], () => ({
     access, projects: projects(),
-    clis: Object.entries(programs).map(([id, label]) => ({ id, label, installed: Boolean(executable(id)) })),
+    clis: Object.entries(programs).map(([id, label]) => ({ id, label, installed: Boolean(executable(id)), supported: id === 'codex' })),
   })),
   terminal_open: appTool('Attach the CLI panel to a local pseudoterminal.', {
     access: str, project: str, cli: str, start: { type: 'boolean' }, ...size,

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { reviewBinding, sessionIdPattern } from './codex-review.mjs';
 import { taskDiff } from './diff.mjs';
 import { capabilities } from './doctor.mjs';
+import { activePlanSettings, backendInput, requireCodex, resolvePlan, reviewAuthorization, setSessionPin, taskPlan } from './execution-plan.mjs';
 import { integrationResult, integrationTools } from './integration.mjs';
 import { groupState, taskEvents } from './progress.mjs';
 import { gitOutput, openState, projectRoot, settings } from './state.mjs';
@@ -29,6 +30,19 @@ export function closeWorkers() {
 
 function state() {
   return db ??= openState();
+}
+
+export function effectivePlan(project, cli) {
+  return resolvePlan(state(), { project, cli });
+}
+
+export function projectSettings(project) {
+  return settings(state(), project);
+}
+
+function getSettings({ project: path }) {
+  const profile = path === undefined ? undefined : projectSettings(projectRoot(path));
+  return { ...profile, ...activePlanSettings(state(), profile) };
 }
 
 function task(project, id) {
@@ -62,11 +76,12 @@ function view(row) {
     verification: row.verification ? JSON.parse(row.verification) : 'unverified', deadline: new Date(row.deadline).toISOString(),
     integration, stopRequested: row.stop === 1,
     settingsVersion: row.revision, codexVersion: row.codex_version,
+    executionPlan: taskPlan(row),
     evidence: row.evidence ? JSON.parse(row.evidence) : null,
   };
 }
 
-function start({ project: path, requestId, goal, title, workspace = 'source', parentTaskId = null, mode = 'review' }) {
+function start({ project: path, requestId, goal, title, cli, workspace = 'source', parentTaskId = null, mode = 'review' }) {
   if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(requestId)) {
     throw new Error('requestId 必须由 8–100 个字母、数字、下划线或连字符组成。');
   }
@@ -85,15 +100,15 @@ function start({ project: path, requestId, goal, title, workspace = 'source', pa
   const database = state();
   const find = database.prepare('SELECT * FROM tasks WHERE project = ? AND request_id = ?');
   const reuse = row => {
-    if (row.digest !== digest || row.workspace !== workspace || row.parent_id !== parentTaskId || row.mode !== mode) {
-      throw new Error('此请求 ID 已用于不同任务说明、工作区或续聊目标。');
+    if (row.digest !== digest || row.workspace !== workspace || row.parent_id !== parentTaskId || row.mode !== mode
+        || (taskPlan(row).requestedBackend ?? undefined) !== cli) {
+      throw new Error('此请求 ID 已用于不同的任务说明、执行端、模式、工作区或续聊目标。');
     }
     return view(row);
   };
   const previous = find.get(project, requestId);
   if (previous) return reuse(previous);
-  if (!settings(database, project).enabled) throw new Error('该工作树尚未启用 Codex 只读任务。');
-  const codex = capabilities().codex;
+  let codex;
   const id = randomUUID();
   const workflowId = parent?.workflow_id ?? id;
   const now = Date.now();
@@ -109,13 +124,18 @@ function start({ project: path, requestId, goal, title, workspace = 'source', pa
     }
     const profile = settings(database, project);
     if (!profile.enabled) throw new Error('该工作树已停用。');
+    const plan = resolvePlan(database, { project, cli, confirmed: parent && taskPlan(parent) });
+    requireCodex(plan.backend);
     if (mode === 'fix' && !profile.fixEnabled) throw new Error('此项目尚未单独确认候选修复权限。');
-    const confirmed = profile.confirmedReview;
-    if (!codex.execParameters || (confirmed
-      ? (confirmed.path !== codex.path || confirmed.version !== codex.version)
-      : !codex.operatorReviewOptIn)) {
+    codex = capabilities().codex;
+    const authority = reviewAuthorization(profile, codex);
+    if (!authority) {
       throw new Error('Codex 只读行为尚未确认，或确认的路径及版本与此宿主不符。');
     }
+    const snapshot = {
+      ...plan, requestedBackend: cli ?? null, mode,
+      authorization: { source: mode === 'fix' ? 'project_fix_confirmation' : authority, revision: profile.version },
+    };
     let session = null;
     if (parent) {
       const prior = task(project, parentTaskId);
@@ -138,10 +158,11 @@ function start({ project: path, requestId, goal, title, workspace = 'source', pa
       throw new Error('工作树已有活动或未知任务，或已达到两个并发任务的上限。');
     }
     database.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
-      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, project, requestId, digest, owner, profile.version, codex.version, deadline, workspace, parentTaskId,
-        session, parent?.binding ?? null, parent?.run_directory ?? null, parent?.baseline_head ?? null, workflowId, workflowDeadline, mode, title?.trim() || null);
+        session, parent?.binding ?? null, parent?.run_directory ?? null, parent?.baseline_head ?? null, workflowId, workflowDeadline, mode,
+        title?.trim() || null, JSON.stringify(snapshot));
     database.exec('COMMIT');
   } catch (error) {
     database.exec('ROLLBACK');
@@ -214,8 +235,11 @@ function listTasks({ project: path, limit = 20 }) {
   const rows = state().prepare(`SELECT t.*, (SELECT state FROM integrations WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1) AS integration_state
     FROM tasks t WHERE project = ? ORDER BY
     (state IN ('preparing','running','stopping','unknown')) DESC, rowid DESC LIMIT ?`).all(project, limit);
-  return { project, settings: settings(state(), project), tasks: rows.map(row => ({ taskId: row.id, mode: row.mode,
+  const profile = settings(state(), project);
+  const plan = effectivePlan(project);
+  return { project, settings: { ...profile, backend: plan.backend, executionPlan: plan }, tasks: rows.map(row => ({ taskId: row.id, mode: row.mode,
     title: row.title ?? (row.mode === 'fix' ? '候选修复' : 'Codex 只读检查'), state: recordedState(row), workspace: row.workspace,
+    executionPlan: taskPlan(row),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null, integration: row.integration_state })) };
 }
 
@@ -231,13 +255,17 @@ function tool(description, properties, run, required = Object.keys(properties)) 
 
 export const taskTools = {
   ...integrationTools(state),
-  get_settings: tool('Read fixed Codex settings for the active Git worktree.', { project }, args => settings(state(), projectRoot(args.project))),
+  get_settings: tool('Read global or active-worktree execution preferences, authorization and current readiness.', { project }, getSettings, []),
+  set_session_pin: tool('Set or clear a temporary execution preference when the host provides verified conversation identity.', {
+    project, cli: backendInput, expiresAt: { type: 'number', description: 'Unix epoch milliseconds. Omit cli to clear.' },
+  }, args => setSessionPin(undefined, projectRoot(args.project), args.cli, args.expiresAt), ['project']),
   start_task: tool('Run a legacy isolated read-only review when explicitly requested. For normal delegation use open_terminal.', {
-    project, title, requestId: { type: 'string' }, goal: { type: 'string' },
+    project, title, requestId: { type: 'string' }, goal: { type: 'string' }, cli: backendInput,
     workspace: { type: 'string', enum: ['source', 'candidate'], description: 'Review the current worktree or a new isolated copy. Defaults to source.' },
   }, start, ['project', 'requestId', 'goal']),
   resume_task: tool('Resume exactly the recorded Codex session. Default read-only. Use fix only for explicitly authorized candidate edits.', {
-    project, taskId, title, requestId: { type: 'string' }, goal: { type: 'string' }, mode: { type: 'string', enum: ['review', 'fix'] },
+    project, taskId, title, requestId: { type: 'string' }, goal: { type: 'string' }, cli: backendInput,
+    mode: { type: 'string', enum: ['review', 'fix'] },
   }, ({ taskId: parentTaskId, ...args }) => start({ ...args, parentTaskId }), ['project', 'taskId', 'requestId', 'goal']),
   get_task: tool('Read task status and bounded evidence.', { project, taskId }, get),
   get_result: tool('Read execution evidence and, for an isolated candidate, the real B→W diff. '

@@ -113,6 +113,16 @@ export function openState() {
     if (user_version < 6) {
       db.exec('ALTER TABLE tasks ADD COLUMN cli_pid INTEGER; PRAGMA user_version = 6;');
     }
+    if (user_version < 7) {
+      db.exec(`
+        CREATE TABLE execution_preferences (
+          scope TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+          backend TEXT CHECK (backend IN ('codex', 'claude', 'codebuddy'))
+        );
+        ALTER TABLE tasks ADD COLUMN execution_plan TEXT;
+        PRAGMA user_version = 7;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');

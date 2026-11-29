@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { capabilities } from './doctor.mjs';
+import { backendInput } from './execution-plan.mjs';
 import { closeWorkers, dashboard, taskTools } from './tasks.mjs';
 import { closeTerminals, openTerminal, terminalTools } from './terminal.mjs';
 
@@ -16,9 +17,9 @@ const tools = {
   ...taskTools,
   ...terminalTools,
   open_terminal: {
-    description: 'Open the visible CLI terminal or dispatch an explicitly requested task to it. For dispatch include the active worktree path, goal, stable requestId, and the requested CLI (default codex).',
+    description: 'Open the visible CLI terminal or dispatch an explicitly requested task to it. For dispatch include the active worktree path, goal, stable requestId, and CLI only if explicitly specified.',
     inputSchema: { type: 'object', properties: {
-      project: { type: 'string' }, cli: { type: 'string', enum: ['codex', 'claude', 'codebuddy'] },
+      project: { type: 'string' }, cli: backendInput,
       goal: { type: 'string' }, requestId: { type: 'string' },
     }, additionalProperties: false },
     _meta: { ui: { resourceUri: terminal.uri }, 'com.google.antigravity/ui': {
