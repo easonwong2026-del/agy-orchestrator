@@ -163,26 +163,29 @@ function pageOf(buffer, cursor, limit) {
   return { text, next: end };
 }
 
-function boundedChanges(changes) {
+function changePage(changes, cursor) {
+  if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > changes.length) throw new Error('文件清单读取位置无效。');
   const list = [];
   let bytes = 0;
-  for (const change of changes) {
-    const size = Buffer.byteLength(JSON.stringify(change)) + 1;
+  for (let index = cursor; index < changes.length; index += 1) {
+    const size = Buffer.byteLength(JSON.stringify(changes[index])) + 1;
     if (list.length && bytes + size > metaLimit) break;
-    list.push(change);
+    list.push(changes[index]);
     bytes += size;
   }
-  return { list, truncated: list.length < changes.length };
+  return { list, next: cursor + list.length, truncated: cursor + list.length < changes.length };
 }
 
-function versionOf(head, changes) {
-  return sha(JSON.stringify([head, changes.map(change => (change.status === 'unknown'
+function versionOf(head, changes, rendered) {
+  // The rendered text is part of the digest, so a changed render at the same file state
+  // invalidates old cursors instead of silently shifting page boundaries.
+  return sha(JSON.stringify([head, rendered, changes.map(change => (change.status === 'unknown'
     ? [change.name, change.status]
     : [change.name, change.before.kind, change.before.mode, change.before.fingerprint,
       change.after.kind, change.after.mode, change.after.fingerprint]))]));
 }
 
-export function taskDiff(row, { cursor = 0, limit = pageLimit, version } = {}) {
+export function taskDiff(row, { cursor = 0, limit = pageLimit, version, changesCursor } = {}) {
   if (!Number.isSafeInteger(cursor) || cursor < 0) throw new Error('差异读取位置无效。');
   if (typeof limit !== 'number' || !Number.isFinite(limit)) throw new Error('差异分页大小无效。');
   if (version !== undefined && (typeof version !== 'string' || !fingerprint.test(version))) throw new Error('差异版本无效。');
@@ -240,22 +243,27 @@ export function taskDiff(row, { cursor = 0, limit = pageLimit, version } = {}) {
       Object.assign(record, { diffAvailable: false, reason: bound(error.message) });
     }
   }
-  const digest = versionOf(source.baseline.head, changes);
+  const digest = versionOf(source.baseline.head, changes, rendered);
   if (version !== undefined && version !== digest) throw new Error('候选内容已变化，请从 cursor 0 重新读取差异。');
-  if (cursor > 0 && version === undefined) throw new Error('续页需要提供首次读取返回的 version。');
+  if ((cursor > 0 || changesCursor !== undefined) && version === undefined) {
+    throw new Error('续页需要提供首次读取返回的 version。');
+  }
   const buffer = Buffer.from(rendered, 'utf8');
   if (cursor > buffer.length) throw new Error('差异读取位置超出当前内容。');
   const slice = pageOf(buffer, cursor, pageSize);
   const summary = changes.reduce((counts, change) => ({ ...counts, [change.status]: (counts[change.status] ?? 0) + 1 }), {});
-  const bounded = cursor === 0 ? boundedChanges(changes) : null;
+  // The file list follows the first read or an explicit changesCursor, so later diff pages stay small.
+  const page = cursor === 0 || changesCursor !== undefined ? changePage(changes, changesCursor ?? 0) : null;
   return {
     available: true,
     version: digest,
     baseline: { head: source.baseline.head, headName: source.baseline.headName },
     changeCount: changes.length,
     summary,
-    changes: bounded?.list,
-    changesTruncated: bounded?.truncated,
+    changes: page?.list,
+    changesCursor: page ? changesCursor ?? 0 : undefined,
+    changesNextCursor: page?.next,
+    changesTruncated: page?.truncated,
     complete: changes.every(change => change.diffAvailable !== false),
     diff: slice.text,
     cursor,

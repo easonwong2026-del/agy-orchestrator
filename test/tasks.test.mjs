@@ -200,6 +200,10 @@ process.stdin.on('end', () => {
     assert.match(diff.diff, /-unstaged user edit/);
     assert.match(diff.diff, /\+fixed/);
     assert.equal(diff.complete, true);
+    assert.equal(diff.changesTruncated, false);
+    assert.equal(diff.changesNextCursor, 1);
+    assert.deepEqual((await reopened.call('get_result', { taskId: one.taskId, diff: true,
+      changesCursor: 0, version: diff.version })).changes.map(change => change.name), ['fixture.txt']);
     assert.equal((await reopened.call('get_result', { taskId: one.taskId })).available, undefined);
     assert.equal((await reopened.call('get_result', { taskId: one.taskId, diff: true,
       cursor: diff.nextCursor, version: diff.version })).version, diff.version);

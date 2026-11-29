@@ -32,8 +32,9 @@ test('MCP stdio lists tools and returns capabilities without mixing in CLI outpu
   assert.equal(terminalResource.mimeType, 'text/html;profile=mcp-app');
   assert.deepEqual(list.result.tools.find(tool => tool.name === 'terminal_io')._meta.ui.visibility, ['app']);
   const resultSchema = list.result.tools.find(tool => tool.name === 'get_result').inputSchema.properties;
-  assert.deepEqual(Object.keys(resultSchema), ['project', 'taskId', 'diff', 'cursor', 'limit', 'version']);
+  assert.deepEqual(Object.keys(resultSchema), ['project', 'taskId', 'diff', 'cursor', 'limit', 'changesCursor', 'version']);
   assert.equal(resultSchema.version.type, 'string');
+  assert.equal(resultSchema.changesCursor.type, 'number');
   const scripts = [...terminalResource.text.matchAll(/<script>([\s\S]*?)<\/script>/g)];
   assert.equal(scripts.length, 3);
   assert.match(scripts[0][1], /xterm/);

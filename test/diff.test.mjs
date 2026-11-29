@@ -320,3 +320,90 @@ test('oversized baseline content degrades only that file', () => {
     cleanup(directory, previous);
   }
 });
+
+test('the change list pages independently, stays bounded and keeps every entry readable', () => {
+  const previous = process.env.AGY_ORCHESTRATOR_DATA_DIR;
+  const many = Object.fromEntries(Array.from({ length: 60 }, (_, index) => [`many/file-${index}.txt`, 'head\n']));
+  const { directory, project } = repository(many);
+  try {
+    for (const name of Object.keys(many)) writeFileSync(join(project, name), `dirty ${name}\n`);
+    const { worktree, row } = candidate(directory, project);
+    for (const name of Object.keys(many)) writeFileSync(join(worktree, name), `candidate ${name}\n`);
+
+    const first = taskDiff(row);
+    assert.equal(first.changeCount, 60);
+    assert.equal(first.changesCursor, 0);
+    assert.equal(first.changesTruncated, true);
+    const names = first.changes.map(change => change.name);
+    const sizes = [Buffer.byteLength(JSON.stringify(first.changes))];
+    let page = first;
+    let guard = 0;
+    while (page.changesTruncated && guard++ < 20) {
+      page = taskDiff(row, { cursor: 0, changesCursor: page.changesNextCursor, version: first.version });
+      assert.equal(page.version, first.version);
+      assert.notEqual(page.changesCursor, page.changesNextCursor);
+      names.push(...page.changes.map(change => change.name));
+      sizes.push(Buffer.byteLength(JSON.stringify(page.changes)));
+    }
+    assert.equal(guard < 20, true);
+    assert.deepEqual([...new Set(names)].sort(), Object.keys(many).sort());
+    assert.equal(names.length, 60);
+    assert.equal(Math.max(...sizes) <= 10 * 1024, true);
+    assert.equal(page.changesTruncated, false);
+
+    assert.throws(() => taskDiff(row, { changesCursor: 9999, version: first.version }), /位置无效/);
+    assert.throws(() => taskDiff(row, { changesCursor: 0 }), /version/);
+    writeFileSync(join(worktree, 'many/file-0.txt'), 'changed after the first read\n');
+    assert.throws(() => taskDiff(row, { changesCursor: 1, version: first.version }), /已变化/);
+  } finally {
+    cleanup(directory, previous);
+  }
+});
+
+test('binary and unreadable files stay listed with their status and reason', () => {
+  const previous = process.env.AGY_ORCHESTRATOR_DATA_DIR;
+  const { directory, project } = repository({ 'broken.txt': 'head\n' });
+  try {
+    writeFileSync(join(project, 'broken.txt'), 'dirty broken\n');
+    const { worktree, root, manifest, save, row } = candidate(directory, project);
+    writeFileSync(join(worktree, 'broken.txt'), 'candidate broken\n');
+    writeFileSync(join(worktree, 'bin.dat'), Buffer.from([0, 1, 2, 3]));
+
+    const document = manifest();
+    const blob = document.entries.find(([name]) => name === 'broken.txt')[1].blob;
+    save(document);
+    unlinkSync(join(root, 'baseline', blob));
+
+    const result = taskDiff(row);
+    const byName = new Map(result.changes.map(change => [change.name, change]));
+    assert.equal(result.complete, false);
+    assert.equal(result.changesTruncated, false);
+    assert.equal(byName.get('bin.dat').binary, true);
+    assert.equal(byName.get('bin.dat').diffAvailable, true);
+    assert.equal(byName.get('broken.txt').diffAvailable, false);
+    assert.match(byName.get('broken.txt').reason, /不可读/);
+    assert.match(byName.get('broken.txt').after.fingerprint, /^[a-f0-9]{64}$/);
+  } finally {
+    cleanup(directory, previous);
+  }
+});
+
+test('repeated reads at the same version render the same pages', () => {
+  const previous = process.env.AGY_ORCHESTRATOR_DATA_DIR;
+  const { directory, project } = repository({ 'tracked.txt': 'head\n' });
+  try {
+    writeFileSync(join(project, 'tracked.txt'), 'dirty\n');
+    const { worktree, row } = candidate(directory, project);
+    writeFileSync(join(worktree, 'tracked.txt'), 'candidate\n');
+    writeFileSync(join(worktree, 'bin.dat'), Buffer.from([0, 1, 2, 3]));
+
+    const first = taskDiff(row, { limit: 4096 });
+    const second = taskDiff(row, { limit: 4096 });
+    assert.equal(second.version, first.version);
+    assert.equal(second.diff, first.diff);
+    assert.deepEqual(second.changes, first.changes);
+    assert.equal(second.nextCursor, first.nextCursor);
+  } finally {
+    cleanup(directory, previous);
+  }
+});
