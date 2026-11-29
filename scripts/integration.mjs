@@ -102,6 +102,19 @@ function getFix(db, project, id) {
   return row;
 }
 
+export function authorizeApply(db, project, taskId, version) {
+  return atomic(db, () => {
+    const row = getFix(db, project, taskId);
+    const proof = row.verification && JSON.parse(row.verification);
+    if (proof?.status !== 'passed' || proof.version !== version) throw new Error('只能授权当前已核验的候选版本。');
+    if ((row.requires_managed || registeredTest(db, project)) && proof.kind !== 'managed_checks') {
+      throw new Error('此候选需要托管测试证据。');
+    }
+    db.prepare('UPDATE tasks SET apply_approval = ? WHERE id = ?').run(version, taskId);
+    return { project, taskId, version, authorization: 'local_operator' };
+  });
+}
+
 function idle(db, project) {
   return !db.prepare(`SELECT 1 FROM tasks WHERE project = ? AND state IN ('preparing','running','stopping','unknown')
     UNION ALL SELECT 1 FROM integrations WHERE project = ? AND state IN ('applying','needs_recovery') LIMIT 1`).get(project, project);
@@ -142,8 +155,10 @@ export function recordManagedResult(db, row, spec, codexPath, stage, evidence) {
       status: 'passed', kind: 'managed_checks',
       version: hash([spec.candidateVersion, spec.diffVersion, spec.environment, row.id]),
       candidateVersion: spec.candidateVersion, diffVersion: spec.diffVersion, inputs: spec.inputs,
+      reviewEvidence: { pageCoverage: 'complete', semanticReview: 'unrecorded' },
       fileChecks: spec.fileChecks, commandChecks: { ...evidence, taskId: row.id, environment: spec.environment,
-        registrationRevision: spec.command.revision, candidateVersion: spec.candidateVersion },
+        registrationRevision: spec.command.revision, candidateVersion: spec.candidateVersion,
+        environmentCoverage: 'declared_inputs_only', externalInputCount: spec.command.externalInputs?.length ?? 0 },
     };
     db.prepare('UPDATE tasks SET verification = ? WHERE id = ?').run(JSON.stringify(verification), row.parent_id);
     recordEvent(db, row.parent_id, 'candidate_verified');
@@ -264,7 +279,7 @@ function reserveVerification(db, { project, taskId, checks, inputs, diffVersion,
     .run(id, project, requestId, digest, owner, row.revision, codex.version, Math.min(row.workflow_deadline, Date.now() + 20 * 60 * 1000),
       taskId, row.binding, row.run_directory, row.baseline_head, row.workflow_id, row.workflow_deadline,
       JSON.stringify({ ...taskPlan(row), mode: 'verify' }), JSON.stringify(spec));
-  db.prepare('UPDATE tasks SET verification = NULL WHERE id = ?').run(taskId);
+  db.prepare('UPDATE tasks SET requires_managed = 1, verification = NULL, apply_approval = NULL WHERE id = ?').run(taskId);
   return { id, codexPath: codex.path };
 }
 
@@ -319,7 +334,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         throw new Error('候选内容或验证输入已变化，需要重新验证。');
       }
       const registration = registeredTest(db, project);
-      if (registration && !managed) throw new Error('项目已登记验证命令，此候选需要托管测试证据。');
+      if ((row.requires_managed || registration) && !managed) throw new Error('此候选需要托管测试证据。');
       if (managed) {
         const codex = capabilities().codex;
         const stage = db.prepare('SELECT state, parent_id FROM tasks WHERE id = ?').get(verification.commandChecks.taskId);
@@ -329,6 +344,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         }
         checkedDiff(db, row, verification.diffVersion);
       }
+      if (row.apply_approval !== version) throw new Error('请先在本机授权此候选版本回写。');
       const drift = workingDiff(row, plan, verification.inputs, strict);
       let remaining = budget;
       const files = plan.changes.map(({ name, before, after }) => {
@@ -343,9 +359,11 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       });
       const id = randomUUID();
       const journal = { head: plan.baseline.head, headName: plan.baseline.headName, files, drift, cursor: 0, tested: managed,
+        authorization: 'local_operator',
         ...(managed && { testRevision: registration.revision }) };
       db.prepare("INSERT INTO integrations VALUES (?, ?, ?, ?, ?, 'applying', ?)")
         .run(id, taskId, project, version, process.pid, JSON.stringify(journal));
+      db.prepare('UPDATE tasks SET apply_approval = NULL WHERE id = ?').run(taskId);
       recordEvent(db, taskId, 'applying');
       return { id, journal };
     });
@@ -353,7 +371,8 @@ export function integrationTools(state, { owner, launchWorker, view }) {
     const { id, journal } = op;
     const save = db.prepare('UPDATE integrations SET state = ?, journal = ? WHERE id = ?');
     const allowed = () => {
-      getFix(db, project, taskId);
+      const row = getFix(db, project, taskId);
+      if (row.requires_managed && !journal.tested) throw new Error('此候选现需托管测试证据。');
       if (journal.tested && registeredTest(db, project)?.revision !== journal.testRevision) {
         throw new Error('托管测试登记在回写期间发生变化。');
       }
@@ -428,7 +447,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       file: { type: 'string' }, expectedText: { type: 'string' },
       runTests: { type: 'boolean' }, diffVersion: { type: 'string' }, requestId: { type: 'string' },
     }, taskArgs, verify),
-    apply_result: tool('Apply a verified candidate version to the main worktree while preserving its Git index.', {
+    apply_result: tool('Apply a verified candidate version after the local operator explicitly authorizes that version. Preserves the main Git index.', {
       ...projectTask, version: { type: 'string' }, strict: { type: 'boolean' },
     }, [...taskArgs, 'version'], apply),
     recover_apply: tool('Restore unchanged paths from an interrupted apply and list paths needing manual recovery.', {

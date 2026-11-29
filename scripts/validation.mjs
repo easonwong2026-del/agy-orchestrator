@@ -1,29 +1,76 @@
 import { createHash } from 'node:crypto';
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import { reviewBinding } from './codex-review.mjs';
 
 export const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+function declaredExternalInputs(command) {
+  const paths = command.externalInputs ?? [];
+  const absoluteArgs = command.argv.slice(1).map(arg => arg.startsWith('-') && arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : arg);
+  if (absoluteArgs.some(arg => isAbsolute(arg) && !paths.includes(arg))) {
+    throw new Error('绝对路径参数必须登记为 externalInputs，候选内文件请使用相对路径。');
+  }
+  return paths;
+}
+
+function fileIdentity(stat) {
+  return [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].map(String);
+}
+
+function externalFingerprint(path) {
+  const target = realpathSync(path);
+  const fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.size > 8n * 1024n * 1024n) throw new Error('外部验证输入必须是最多 8 MiB 的普通文件。');
+    const bytes = Buffer.alloc(Number(before.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!read) throw new Error('外部验证输入读取不完整。');
+      offset += read;
+    }
+    const identity = fileIdentity(before);
+    if (realpathSync(path) !== target || JSON.stringify(identity) !== JSON.stringify(fileIdentity(statSync(target, { bigint: true })))) {
+      throw new Error('外部验证输入读取期间发生变化。');
+    }
+    return [path, target, identity, createHash('sha256').update(bytes).digest('hex')];
+  } finally { closeSync(fd); }
+}
+
 export function saveTestRegistration(db, project, definition) {
   let command = null;
   if (definition !== null) {
-    const { argv, inputs = [] } = definition ?? {};
+    const { argv, inputs = [], externalInputs = [] } = definition ?? {};
     if (!Array.isArray(argv) || !argv.length || argv.length > 32 || typeof argv[0] !== 'string' || !isAbsolute(argv[0])
         || argv.some(arg => typeof arg !== 'string' || /[\x00-\x1f\x7f]/.test(arg))
         || Buffer.byteLength(JSON.stringify(argv)) > 4096 || !Array.isArray(inputs) || inputs.length > 32
         || inputs.some(path => typeof path !== 'string' || path.length > 512 || /[\x00-\x1f\x7f]/.test(path)
-          || path.split('/').some(part => !part || part === '..' || part === '.'))) {
+          || path.split('/').some(part => !part || part === '..' || part === '.'))
+        || !Array.isArray(externalInputs) || externalInputs.length > 16
+        || externalInputs.some(path => typeof path !== 'string' || !isAbsolute(path) || path.length > 1024 || /[\x00-\x1f\x7f]/.test(path))) {
       throw new Error('请登记绝对路径 argv 和工作树相对输入文件。');
     }
     const executable = realpathSync(argv[0]);
     if (!statSync(executable).isFile()) throw new Error('验证入口必须是可执行文件。');
     accessSync(executable, constants.X_OK);
-    command = JSON.stringify({ argv: [executable, ...argv.slice(1)], inputs: [...new Set(inputs)].sort() });
+    const value = { argv: [executable, ...argv.slice(1)], inputs: [...new Set(inputs)].sort(),
+      externalInputs: [...new Set(externalInputs)].sort() };
+    for (const path of declaredExternalInputs(value)) externalFingerprint(path);
+    command = JSON.stringify(value);
   }
-  db.prepare(`INSERT INTO test_registrations (project, revision, command) VALUES (?, 1, ?)
-    ON CONFLICT(project) DO UPDATE SET revision = test_registrations.revision + 1, command = excluded.command
-    WHERE test_registrations.command IS NOT excluded.command`).run(project, command);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`INSERT INTO test_registrations (project, revision, command) VALUES (?, 1, ?)
+      ON CONFLICT(project) DO UPDATE SET revision = test_registrations.revision + 1, command = excluded.command
+      WHERE test_registrations.command IS NOT excluded.command`).run(project, command);
+    if (command) db.prepare("UPDATE tasks SET requires_managed = 1 WHERE project = ? AND mode = 'fix' AND requires_managed = 0").run(project);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
   return registeredTest(db, project);
 }
 
@@ -40,12 +87,9 @@ export function testArgv(directory, command) {
 export function testEnvironment(row, executable, command) {
   const file = command.argv[0];
   if (realpathSync(file) !== file) throw new Error('测试入口已指向其他文件。');
-  const identity = path => {
-    const stat = statSync(path, { bigint: true });
-    return [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].map(String);
-  };
   return hash([reviewBinding(row.project, row.run_directory, executable), command.revision, testArgv(row.run_directory, command),
-    identity(file), identity(executable), process.version, process.arch]);
+    fileIdentity(statSync(file, { bigint: true })), fileIdentity(statSync(executable, { bigint: true })),
+    declaredExternalInputs(command).map(externalFingerprint), process.version, process.arch]);
 }
 
 export function noteReviewPage(db, taskId, page) {

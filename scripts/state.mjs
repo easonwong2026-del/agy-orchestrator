@@ -136,6 +136,17 @@ export function openState() {
         PRAGMA user_version = 8;
       `);
     }
+    if (user_version < 9) {
+      db.exec(`
+        ALTER TABLE tasks ADD COLUMN requires_managed INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN apply_approval TEXT;
+        UPDATE tasks SET requires_managed = 1 WHERE mode = 'fix' AND (
+          EXISTS (SELECT 1 FROM test_registrations r WHERE r.project = tasks.project AND (r.command IS NOT NULL OR r.revision > 1))
+          OR EXISTS (SELECT 1 FROM tasks v WHERE v.parent_id = tasks.id AND v.mode = 'verify')
+        );
+        PRAGMA user_version = 9;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');

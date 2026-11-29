@@ -161,11 +161,11 @@ function start({ project: path, requestId, goal, title, cli, workspace = 'source
       throw new Error('工作树已有活动或未知任务，或已达到两个并发任务的上限。');
     }
     database.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
-      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan, requires_managed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, project, requestId, digest, owner, profile.version, codex.version, deadline, workspace, parentTaskId,
         session, parent?.binding ?? null, parent?.run_directory ?? null, parent?.baseline_head ?? null, workflowId, workflowDeadline, mode,
-        title?.trim() || null, JSON.stringify(snapshot));
+        title?.trim() || null, JSON.stringify(snapshot), Number(mode === 'fix' && Boolean(registeredTest(database, project))));
     database.exec('COMMIT');
   } catch (error) {
     database.exec('ROLLBACK');
@@ -278,7 +278,7 @@ export const taskTools = {
   get_result: tool('Read execution evidence and, for an isolated candidate, the real B→W diff. '
     + 'The diff and the change list page independently: use cursor/nextCursor for the diff and changesCursor/changesNextCursor for the list, '
     + 'always with the same version, which is rejected once the candidate or its rendering changes. '
-    + 'Treat a review as passed only when complete is true, changesTruncated is false, and every page has been read.', {
+    + 'reviewComplete indicates page coverage only. Perform the semantic review independently.', {
     project, taskId, diff: { type: 'boolean' }, cursor: { type: 'number' }, limit: { type: 'number' },
     changesCursor: { type: 'number' }, version: { type: 'string' },
   }, args => {
@@ -287,7 +287,7 @@ export const taskTools = {
     const current = view(row);
     if (!args.diff) return current;
     const page = taskDiff(row, { cursor: args.cursor, limit: args.limit, changesCursor: args.changesCursor, version: args.version });
-    return { ...current, ...page, reviewComplete: noteReviewPage(state(), row.id, page) };
+    return { ...current, ...page, reviewComplete: noteReviewPage(state(), row.id, page), semanticReview: 'unrecorded' };
   }, ['project', 'taskId']),
   list_tasks: tool('Show recent tasks, including current active runs, for the selected Git worktree.',
     { project, limit: { type: 'number' } }, listTasks, ['project']),

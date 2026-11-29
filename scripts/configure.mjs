@@ -1,5 +1,6 @@
 import { capabilities } from './doctor.mjs';
 import { activePlanSettings, savePreference } from './execution-plan.mjs';
+import { authorizeApply } from './integration.mjs';
 import { openState, projectRoot, settings } from './state.mjs';
 import { registeredTest, saveTestRegistration } from './validation.mjs';
 
@@ -8,16 +9,20 @@ const confirm = ['confirm-review', 'confirm-fix'].includes(command);
 const setDefault = command === 'set-default';
 const planCommand = setDefault || ['reset-default', 'plan'].includes(command);
 const testCommand = ['set-test', 'clear-test', 'test-registration'].includes(command);
-if (extra.length || (confirm && (!first || !second))
+const applyCommand = command === 'authorize-apply';
+if ((applyCommand ? (!first || !second || extra.length !== 1 || !/^[a-f0-9]{64}$/.test(extra[0])) : extra.length)
+    || (confirm && (!first || !second))
     || (planCommand && (setDefault ? !first : second !== undefined))
     || (testCommand && (!first || (command === 'set-test' ? !second : second !== undefined)))
-    || (!confirm && !planCommand && !testCommand && (!['enable', 'disable', 'status'].includes(command) || !first || second !== undefined))) {
+    || (!applyCommand && !confirm && !planCommand && !testCommand
+      && (!['enable', 'disable', 'status'].includes(command) || !first || second !== undefined))) {
   console.error('用法：PLUGIN_DATA=/absolute/data node scripts/configure.mjs enable|disable|status /absolute/project\n'
     + '对应权限探针通过后：PLUGIN_DATA=/absolute/data node scripts/configure.mjs confirm-review|confirm-fix /absolute/project /absolute/codex\n'
     + '执行偏好：node scripts/configure.mjs set-default codex|claude|codebuddy [/absolute/project]\n'
     + '查询及清除：node scripts/configure.mjs plan|reset-default [/absolute/project]\n'
     + '验证命令：node scripts/configure.mjs set-test /absolute/project \'{"argv":["/absolute/executable"],"inputs":[]}\'\n'
-    + '查询及清除：node scripts/configure.mjs test-registration|clear-test /absolute/project');
+    + '查询及清除：node scripts/configure.mjs test-registration|clear-test /absolute/project\n'
+    + '回写授权：node scripts/configure.mjs authorize-apply /absolute/project TASK_ID VERIFICATION_VERSION');
   process.exit(2);
 }
 
@@ -54,7 +59,9 @@ try {
   const path = setDefault ? second : first;
   const project = path === undefined ? undefined : projectRoot(path);
   db = openState();
-  if (testCommand) {
+  if (applyCommand) {
+    console.log(JSON.stringify(authorizeApply(db, project, second, extra[0]), null, 2));
+  } else if (testCommand) {
     const definition = command === 'set-test' ? JSON.parse(second) : null;
     if (command === 'set-test' && !definition) throw new Error('请提供验证命令定义。');
     const registration = command === 'test-registration' ? registeredTest(db, project)
@@ -65,7 +72,7 @@ try {
   } else if (command !== 'status') {
     updateAuthority(db, project);
   }
-  if (!testCommand) {
+  if (!testCommand && !applyCommand) {
     const profile = project ? settings(db, project) : undefined;
     console.log(JSON.stringify({ ...profile, ...activePlanSettings(db, profile) }, null, 2));
   }

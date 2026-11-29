@@ -23,7 +23,8 @@ test('v6 data survives migration and execution preferences follow the real workt
 
   const old = openState();
   old.exec(`DROP TABLE execution_preferences; DROP TABLE test_registrations; DROP TABLE candidate_reviews;
-    ALTER TABLE tasks DROP COLUMN execution_plan; ALTER TABLE tasks DROP COLUMN verification_spec; PRAGMA user_version = 6`);
+    ALTER TABLE tasks DROP COLUMN execution_plan; ALTER TABLE tasks DROP COLUMN verification_spec;
+    ALTER TABLE tasks DROP COLUMN requires_managed; ALTER TABLE tasks DROP COLUMN apply_approval; PRAGMA user_version = 6`);
   old.prepare('INSERT INTO projects (project, enabled, revision, review_path, review_version, fix_enabled) VALUES (?, 1, 9, ?, ?, 1)')
     .run(project, '/fixture/codex', 'codex-cli fixture');
   old.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state, mode)
@@ -31,7 +32,7 @@ test('v6 data survives migration and execution preferences follow the real workt
   old.close();
   const db = openState();
   t.after(() => db.close());
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 8);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 9);
   const grants = settings(db, project);
   assert.equal(grants.version, 9);
   assert.equal(grants.fixEnabled, true);

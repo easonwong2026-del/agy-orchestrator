@@ -248,6 +248,9 @@ process.stdin.on('end', () => {
     assert.equal((await reopened.call('verify_candidate', { taskId: one.taskId, file: 'fixture.txt',
       expectedText: 'fixed\n', inputs: ['lock.txt'] })).version, passed.version);
     const apply = { taskId: one.taskId, version: passed.version };
+    assert.match((await reopened.call('apply_result', apply)).content[0].text, /先在本机授权/);
+    assert.equal((await reopened.call('apply_result', { ...apply, authorized: true })).isError, true);
+    configure('authorize-apply', project, one.taskId, passed.version);
     writeFileSync(original, 'simultaneous user edit\n');
     assert.equal((await reopened.call('apply_result', apply)).isError, true);
     assert.equal(readFileSync(original, 'utf8'), 'simultaneous user edit\n');
@@ -275,6 +278,7 @@ process.stdin.on('end', () => {
       'fixture.txt': hash('fixed\n'), 'nested/second.txt': hash('second fixed\n'),
     } });
     assert.equal(secondPlan.status, 'passed');
+    configure('authorize-apply', project, two.taskId, secondPlan.version);
     const nested = join(project, 'nested');
     chmodSync(nested, 0o500);
     let interrupted;
@@ -296,6 +300,7 @@ process.stdin.on('end', () => {
 
     const three = await fix('three', 'fix one file');
     const lastPlan = await reopened.call('verify_candidate', { taskId: three.taskId, checks: { 'fixture.txt': hash('fixed\n') } });
+    configure('authorize-apply', project, three.taskId, lastPlan.version);
     const [stopped, cancel] = await reopened.callPair(['apply_result', { taskId: three.taskId, version: lastPlan.version }],
       ['cancel_task', { taskId: three.taskId }]);
     assert.equal(cancel.stopRequested, true);
@@ -317,9 +322,15 @@ process.stdin.on('end', () => {
     rmSync(binaryPath);
     const review = await reopened.call('get_result', { taskId: managed.taskId, diff: true });
     assert.equal(review.reviewComplete, true);
+    assert.equal(review.semanticReview, 'unrecorded');
     managedRequest.diffVersion = review.version;
     const fileOnly = await reopened.call('verify_candidate', { taskId: managed.taskId, file: 'fixture.txt', expectedText: 'fixed\n' });
     assert.match((await reopened.call('apply_result', { taskId: managed.taskId, version: fileOnly.version })).content[0].text, /托管测试证据/);
+    configure('clear-test', project);
+    assert.match((await reopened.call('apply_result', { taskId: managed.taskId, version: fileOnly.version })).content[0].text, /托管测试证据/);
+    assert.match(spawnSync(process.execPath, [script('configure'), 'authorize-apply', project, managed.taskId, fileOnly.version],
+      { env, encoding: 'utf8' }).stderr, /托管测试证据/);
+    register('process.exit(7)');
     const failed = await reopened.call('verify_candidate', managedRequest);
     const failure = await waitFor(reopened, failed.taskId, 'blocked');
     assert.equal(failure.evidence.exitCode, 7);
@@ -347,6 +358,7 @@ process.stdin.on('end', () => {
     const verified = (await reopened.call('get_result', { taskId: managed.taskId })).verification;
     assert.equal(verified.kind, 'managed_checks');
     assert.equal(verified.diffVersion, review.version);
+    assert.deepEqual(verified.reviewEvidence, { pageCoverage: 'complete', semanticReview: 'unrecorded' });
     assert.deepEqual(verified.fileChecks, { status: 'passed', files: ['fixture.txt'] });
     assert.equal(verified.commandChecks.directory, managed.runDirectory);
     assert.equal(verified.commandChecks.argv[0], realpathSync(process.execPath));
@@ -361,10 +373,27 @@ process.stdin.on('end', () => {
     writeFileSync(input, originalInput);
     register('process.exit(0)');
     assert.match((await reopened.call('apply_result', managedApply)).content[0].text, /配置或环境已变化/);
-    register(passingCommand);
+    const externalScript = join(directory, 'external-test.cjs');
+    writeFileSync(externalScript, passingCommand);
+    const external = { argv: [process.execPath, externalScript], inputs: ['lock.txt'] };
+    assert.match(spawnSync(process.execPath, [script('configure'), 'set-test', project, JSON.stringify(external)],
+      { env, encoding: 'utf8' }).stderr, /externalInputs/);
+    configure('set-test', project, JSON.stringify({ ...external, externalInputs: [externalScript] }));
     const recheck = await reopened.call('verify_candidate', { ...passing, requestId: 'test-managed-05' });
     await waitFor(reopened, recheck.taskId, 'verified');
+    const externalProof = (await reopened.call('get_result', { taskId: managed.taskId })).verification;
+    assert.equal(externalProof.commandChecks.environmentCoverage, 'declared_inputs_only');
+    assert.equal(externalProof.commandChecks.externalInputCount, 1);
+    managedApply.version = externalProof.version;
+    assert.match((await reopened.call('apply_result', managedApply)).content[0].text, /先在本机授权/);
+    configure('authorize-apply', project, managed.taskId, managedApply.version);
+    writeFileSync(externalScript, 'process.exit(0)');
+    assert.match((await reopened.call('apply_result', managedApply)).content[0].text, /配置或环境已变化/);
+    writeFileSync(externalScript, passingCommand);
+    const finalCheck = await reopened.call('verify_candidate', { ...passing, requestId: 'test-managed-06' });
+    await waitFor(reopened, finalCheck.taskId, 'verified');
     managedApply.version = (await reopened.call('get_result', { taskId: managed.taskId })).verification.version;
+    configure('authorize-apply', project, managed.taskId, managedApply.version);
     assert.equal((await reopened.call('apply_result', managedApply)).final, 'candidate_command_checks_passed');
     assert.equal(readFileSync(original, 'utf8'), 'fixed\n');
 
