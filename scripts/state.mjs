@@ -64,7 +64,28 @@ export function openState() {
       db.exec(`
         ALTER TABLE projects ADD COLUMN review_path TEXT;
         ALTER TABLE projects ADD COLUMN review_version TEXT;
-        PRAGMA user_version = 2;
+      `);
+    }
+    if (user_version < 3) {
+      db.exec(`
+        ALTER TABLE tasks ADD COLUMN parent_id TEXT;
+        ALTER TABLE tasks ADD COLUMN session_target TEXT;
+        ALTER TABLE tasks ADD COLUMN binding TEXT;
+        ALTER TABLE tasks ADD COLUMN workflow_id TEXT;
+        ALTER TABLE tasks ADD COLUMN workflow_deadline INTEGER;
+      `);
+    }
+    if (user_version < 4) {
+      db.exec(`
+        ALTER TABLE projects ADD COLUMN fix_enabled INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'review';
+        ALTER TABLE tasks ADD COLUMN verification TEXT;
+        CREATE TABLE integrations (
+          id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project TEXT NOT NULL, version TEXT NOT NULL,
+          pid INTEGER NOT NULL, state TEXT NOT NULL, journal TEXT NOT NULL,
+          UNIQUE(task_id, version)
+        );
+        PRAGMA user_version = 4;
       `);
     }
     db.exec('COMMIT');
@@ -77,7 +98,8 @@ export function openState() {
 }
 
 export function settings(db, project) {
-  const saved = db.prepare('SELECT enabled, revision, review_path, review_version FROM projects WHERE project = ?').get(project);
+  const saved = db.prepare('SELECT enabled, revision, review_path, review_version, fix_enabled FROM projects WHERE project = ?').get(project);
   return { project, enabled: saved?.enabled === 1, version: saved?.revision ?? 0, backend: 'codex', mode: 'review',
-    confirmedReview: saved?.review_path ? { path: saved.review_path, version: saved.review_version } : null };
+    confirmedReview: saved?.review_path ? { path: saved.review_path, version: saved.review_version } : null,
+    fixEnabled: saved?.fix_enabled === 1 };
 }

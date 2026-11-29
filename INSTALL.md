@@ -101,7 +101,25 @@ project 是 <临时项目的绝对路径>，requestId 是 agy-smoke-01，workspa
 | 真实 Codex 结果 | 状态为 `awaiting_review`，有 `sessionId` 和 `turn.completed`，摘要包含 `AGY-DIRTY-FIXTURE`。 |
 | 主工作区 | `cat "$AGY_TEST_REPO/fixture.txt"` 仍输出 `AGY-DIRTY-FIXTURE`，`git -C "$AGY_TEST_REPO" show :fixture.txt` 仍输出 `AGY-SMOKE-OK`。 |
 
-保留 Antigravity 版本、`capabilities` 和探针回执、任务 ID 与终态。`awaiting_review` 表示 Codex 已返回，主模型复核仍待完成。真机续聊、回写、关窗保活和原生完成唤醒需另行验收。
+保留 Antigravity 版本、`capabilities` 和探针回执、任务 ID 与终态。`awaiting_review` 表示 Codex 已返回，主模型复核仍待完成。关窗保活和原生完成唤醒另行验收。
+
+## 5. 验收准确续聊和回写
+
+如果只验收续聊，可直接对上一步任务调用 `resume_task`，参数为 `project`、原 `taskId`、新的 `requestId` 和 `goal`。先后创建 A、B 两个不同会话，并让每个会话记住一个私有测试标记。续聊 A 时，检查新 run 的 `parentTaskId`、`runDirectory`、`evidence.resumedSessionId` 和 `evidence.sessionId`。两项会话 ID 必须都等于 A，回答也应回忆起 A 的标记。测试错误项目、候选变化和配置变更时，预期受阻。
+
+验收修复和回写时，先用同一临时项目执行 `confirm-fix`。此命令应在启动审核任务前执行，因为配置变更会使旧绑定失效。只有对临时项目确认了候选写入范围后才启用。
+
+```sh
+PLUGIN_DATA="$AGY_PLUGIN_DATA" "$AGY_NODE_PATH" \
+  "$AGY_LOCAL_PLUGIN/scripts/configure.mjs" confirm-fix "$AGY_TEST_REPO" "$AGY_CODEX_BIN"
+```
+
+1. 暂存 `fixture.txt` 的一版内容，再做一版未暂存编辑。用 `workspace: "candidate"` 启动只读任务，然后用 `resume_task` 和 `mode: "fix"` 明确授权把候选中的 `fixture.txt` 改为指定内容。检查 Codex 返回原会话 ID，主工作区未发生文件写入。
+2. 用修复任务 ID 调用 `verify_candidate`。单个文本文件可提供 `file: "fixture.txt"` 和 `expectedText: "AGY-VERIFIED\n"`。多个文件使用 `checks`，例如 `{"fixture.txt":"<预期 SHA-256>"}`，预期删除的路径用 `null`。按独立的预期内容计算哈希，例如 `printf 'AGY-VERIFIED\n' | shasum -a 256`。若验证依赖锁文件，使用 `inputs` 列出相对路径。
+3. 将 `verify_candidate` 返回的 `version` 交给 `apply_result`。无冲突时结果应为 `applied`，`git show :fixture.txt` 仍能读到原来的暂存内容，HEAD 不变。候选改动在已存在的目录内支持常规文件修改、新增和删除。
+4. 分别制造同一文件改动、验证输入改动、候选核验后改动和无交集漂移。前三种应受阻；无交集漂移在默认模式下允许回写并返回 `not_reverified`，在 `strict: true` 时要求按当前主工作区重建候选和核验。中断后用 `recover_apply` 和返回的 `integrationId` 恢复未被再次修改的路径。
+
+当前验证门槛检查文件内容与声明的输入。重新构建严格模式候选、运行项目测试以及处理 `remaining` 里的外部改动由操作者分别确认。
 
 ## 停用测试
 

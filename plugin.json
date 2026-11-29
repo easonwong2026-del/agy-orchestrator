@@ -2,5 +2,5 @@
   "name": "agy-orchestrator",
   "displayName": "AGY Orchestrator",
   "description": "通过本机 CLI 委派工程任务，并在 Antigravity 中读取可追溯的执行证据。",
-  "version": "0.5.1"
+  "version": "0.6.0"
 }

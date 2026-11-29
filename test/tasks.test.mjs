@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -18,16 +19,31 @@ test('review is gated, idempotent, cancellable, and keeps bounded evidence acros
   mkdirSync(project);
   assert.equal(spawnSync('git', ['init', project]).status, 0);
   writeFileSync(join(project, 'fixture.txt'), 'committed\n');
-  assert.equal(spawnSync('git', ['-C', project, 'add', 'fixture.txt']).status, 0);
+  mkdirSync(join(project, 'nested'));
+  writeFileSync(join(project, 'nested/second.txt'), 'second baseline\n');
+  writeFileSync(join(project, 'lock.txt'), 'locked\n');
+  writeFileSync(join(project, 'notes.txt'), 'notes\n');
+  assert.equal(spawnSync('git', ['-C', project, 'add', '.']).status, 0);
   const commit = spawnSync('git', ['-C', project, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
     '-c', 'commit.gpgSign=false', 'commit', '-m', 'Fixture']);
   assert.equal(commit.status, 0, commit.stderr?.toString());
   writeFileSync(join(project, 'fixture.txt'), 'working\n');
-  writeFileSync(codex, `#!/usr/bin/env node
+  writeFileSync(codex, String.raw`#!/usr/bin/env node
 const args = process.argv.slice(2);
 if (args.includes('--version')) return console.log('codex-cli test');
 if (args.includes('--help')) return console.log('--cd --sandbox --config --disable --json SESSION_ID');
-if (!args.includes('read-only') || !args.includes('approval_policy="never"') || args.at(-1) !== '-') process.exit(3);
+const fix = args.includes('default_permissions="agy-orchestrator-candidate"');
+if (args[0] === 'sandbox') {
+  const path = require('node:path');
+  if (path.dirname(args.at(-1)) !== process.cwd()) {
+    console.error('touch: Operation not permitted');
+    process.exit(1);
+  }
+  require('node:fs').writeFileSync(args.at(-1), '');
+  process.exit(0);
+}
+if ((!fix && !args.includes('read-only')) || !args.includes('approval_policy="never"') || args.at(-1) !== '-' || args.includes('--last')) process.exit(3);
+if (fix && !args.some(arg => arg.startsWith('permissions.agy-orchestrator-candidate=') && arg.includes('network={enabled=false}'))) process.exit(5);
 if (args[args.indexOf('-C') + 1] !== process.cwd()) process.exit(4);
 let prompt = '';
 process.stdin.setEncoding('utf8');
@@ -36,8 +52,16 @@ process.stdin.on('end', () => {
   if (prompt.includes('cancel this')) return setTimeout(() => {}, 30000);
   console.error('fake stderr');
   const send = message => console.log(JSON.stringify(message));
-  send({ type: 'thread.started', thread_id: 'b047ca1a-03b2-4fce-8af0-fbf7d0c7eaea' });
-  const summary = prompt.includes('review isolated snapshot') ? require('node:fs').readFileSync('fixture.txt', 'utf8').trim()
+  const target = args.includes('resume') && args[args.indexOf('--json') + 1];
+  const start = 'b047ca1a-03b2-4fce-8af0-fbf7d0c7eaea';
+  const different = 'c047ca1a-03b2-4fce-8af0-fbf7d0c7eaea';
+  send({ type: 'thread.started', thread_id: prompt.includes('wrong native id') || prompt.includes('second session') ? different : target || start });
+  const files = require('node:fs');
+  if (fix) {
+    files.writeFileSync('fixture.txt', 'fixed\n');
+    if (prompt.includes('two files')) files.writeFileSync('nested/second.txt', 'second fixed\n');
+  }
+  const summary = prompt.includes('review isolated snapshot') ? files.readFileSync('fixture.txt', 'utf8').trim()
     : 'Findings. api_key: sk-abcdefghijklmnop';
   send({ type: 'item.completed', item: { type: 'agent_message', text: summary } });
   if (!prompt.includes('missing terminal')) send({ type: 'turn.completed' });
@@ -52,15 +76,22 @@ process.stdin.on('end', () => {
     servers.push(child);
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
     let id = 0;
+    const request = (name, args) => JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: {
+      name, arguments: { project, ...args },
+    } });
     return {
       child,
       async call(name, args) {
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: {
-          name, arguments: { project, ...args },
-        } }) + '\n');
+        child.stdin.write(request(name, args) + '\n');
         const response = JSON.parse((await lines.next()).value);
         assert.equal(response.id, id);
         return response.result.structuredContent ?? response.result;
+      },
+      async callPair(first, second) {
+        const body = request(...first) + '\n' + request(...second) + '\n';
+        child.stdin.write(body);
+        const replies = [JSON.parse((await lines.next()).value), JSON.parse((await lines.next()).value)];
+        return replies.sort((a, b) => a.id - b.id).map(response => response.result.structuredContent ?? response.result);
       },
     };
   }
@@ -124,6 +155,97 @@ process.stdin.on('end', () => {
     assert.equal((await reopened.call('get_result', { taskId: first.taskId })).state, 'awaiting_review');
     assert.equal((await reopened.call('start_task', request)).taskId, first.taskId);
     assert.equal((await reopened.call('get_result', { taskId: isolated.taskId })).runDirectory, snapshot.runDirectory);
+
+    const another = await reopened.call('start_task', { requestId: 'request-07', goal: 'second session' });
+    assert.notEqual((await waitFor(reopened, another.taskId, 'awaiting_review')).evidence.sessionId, snapshot.evidence.sessionId);
+    const resume = { taskId: isolated.taskId, requestId: 'request-08', goal: 'continue first session' };
+    const otherProject = join(directory, 'other-project');
+    assert.equal(spawnSync('git', ['init', otherProject]).status, 0);
+    assert.equal((await reopened.call('resume_task', { ...resume, project: otherProject })).isError, true);
+    const continuation = await reopened.call('resume_task', resume);
+    const continued = await waitFor(reopened, continuation.taskId, 'awaiting_review');
+    assert.equal(continued.evidence.resumedSessionId, snapshot.evidence.sessionId);
+    assert.equal(continued.evidence.sessionId, snapshot.evidence.sessionId);
+    assert.equal(continued.runDirectory, snapshot.runDirectory);
+    assert.equal((await reopened.call('resume_task', resume)).taskId, continuation.taskId);
+    assert.equal((await reopened.call('resume_task', { ...resume, requestId: 'request-09', mode: 'fix' })).isError, true);
+    const mismatch = await reopened.call('resume_task', { ...resume, requestId: 'request-10', goal: 'wrong native id' });
+    await waitFor(reopened, mismatch.taskId, 'blocked');
+    assert.equal(spawnSync(process.execPath, [script('configure'), 'confirm-fix', project, codex], { env }).status, 0);
+    assert.equal((await reopened.call('resume_task', { ...resume, requestId: 'request-11' })).isError, true);
+
+    async function fix(suffix, goal) {
+      const review = await reopened.call('start_task', { requestId: `review-${suffix}`, workspace: 'candidate', goal: 'review isolated snapshot' });
+      await waitFor(reopened, review.taskId, 'awaiting_review');
+      const changed = await reopened.call('resume_task', { taskId: review.taskId, requestId: `repair-${suffix}`, mode: 'fix', goal });
+      return waitFor(reopened, changed.taskId, 'awaiting_review');
+    }
+    const hash = text => createHash('sha256').update(text).digest('hex');
+    const original = join(project, 'fixture.txt');
+    const staged = spawnSync('git', ['-C', project, 'add', 'fixture.txt']);
+    assert.equal(staged.status, 0);
+    const indexBefore = readFileSync(join(project, '.git/index'));
+    writeFileSync(original, 'unstaged user edit\n');
+    const one = await fix('one', 'fix one file');
+    const draft = { taskId: one.taskId, checks: { 'fixture.txt': hash('fixed\n') }, inputs: ['lock.txt'] };
+    const passed = await reopened.call('verify_candidate', draft);
+    assert.equal(passed.status, 'passed');
+    assert.equal((await reopened.call('verify_candidate', { taskId: one.taskId, file: 'fixture.txt',
+      expectedText: 'fixed\n', inputs: ['lock.txt'] })).version, passed.version);
+    const apply = { taskId: one.taskId, version: passed.version };
+    writeFileSync(original, 'simultaneous user edit\n');
+    assert.equal((await reopened.call('apply_result', apply)).isError, true);
+    assert.equal(readFileSync(original, 'utf8'), 'simultaneous user edit\n');
+    writeFileSync(original, 'unstaged user edit\n');
+    writeFileSync(join(project, 'lock.txt'), 'changed\n');
+    assert.equal((await reopened.call('apply_result', apply)).isError, true);
+    writeFileSync(join(project, 'lock.txt'), 'locked\n');
+    writeFileSync(join(one.runDirectory, 'fixture.txt'), 'candidate changed after verification\n');
+    assert.equal((await reopened.call('apply_result', apply)).isError, true);
+    writeFileSync(join(one.runDirectory, 'fixture.txt'), 'fixed\n');
+    writeFileSync(join(project, 'notes.txt'), 'unrelated user edit\n');
+    assert.equal((await reopened.call('apply_result', { ...apply, strict: true })).isError, true);
+    const applied = await reopened.call('apply_result', apply);
+    assert.equal(applied.status, 'applied');
+    assert.equal(applied.final, 'not_reverified');
+    assert.equal((await reopened.call('apply_result', apply)).integrationId, applied.integrationId);
+    assert.equal(readFileSync(original, 'utf8'), 'fixed\n');
+    assert.equal(spawnSync('git', ['-C', project, 'show', ':fixture.txt'], { encoding: 'utf8' }).stdout, 'working\n');
+    assert.deepEqual(readFileSync(join(project, '.git/index')), indexBefore);
+    assert.equal(readFileSync(join(project, 'notes.txt'), 'utf8'), 'unrelated user edit\n');
+
+    writeFileSync(original, 'second user baseline\n');
+    const two = await fix('two', 'fix two files');
+    const secondPlan = await reopened.call('verify_candidate', { taskId: two.taskId, checks: {
+      'fixture.txt': hash('fixed\n'), 'nested/second.txt': hash('second fixed\n'),
+    } });
+    assert.equal(secondPlan.status, 'passed');
+    const nested = join(project, 'nested');
+    chmodSync(nested, 0o500);
+    let interrupted;
+    try {
+      interrupted = await reopened.call('apply_result', { taskId: two.taskId, version: secondPlan.version });
+    } finally {
+      chmodSync(nested, 0o700);
+    }
+    assert.equal(interrupted.status, 'needs_recovery');
+    assert.equal(readFileSync(original, 'utf8'), 'fixed\n');
+    writeFileSync(original, 'user edit after failure\n');
+    const recovery = { integrationId: interrupted.integrationId };
+    const guarded = await reopened.call('recover_apply', recovery);
+    assert.deepEqual(guarded.remaining, ['fixture.txt']);
+    assert.equal(readFileSync(original, 'utf8'), 'user edit after failure\n');
+    writeFileSync(original, 'fixed\n');
+    assert.equal((await reopened.call('recover_apply', recovery)).status, 'recovered');
+    assert.equal(readFileSync(original, 'utf8'), 'second user baseline\n');
+
+    const three = await fix('three', 'fix one file');
+    const lastPlan = await reopened.call('verify_candidate', { taskId: three.taskId, checks: { 'fixture.txt': hash('fixed\n') } });
+    const [stopped, cancel] = await reopened.callPair(['apply_result', { taskId: three.taskId, version: lastPlan.version }],
+      ['cancel_task', { taskId: three.taskId }]);
+    assert.equal(cancel.stopRequested, true);
+    assert.equal(stopped.status, 'stopped');
+    assert.equal(readFileSync(original, 'utf8'), 'second user baseline\n');
   } finally {
     await Promise.all(servers.map(async child => {
       if (child.exitCode !== null || child.signalCode !== null) return;

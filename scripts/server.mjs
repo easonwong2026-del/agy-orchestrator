@@ -14,7 +14,7 @@ const tools = {
   },
 };
 
-function dispatch(method, params = {}) {
+async function dispatch(method, params = {}) {
   if (method === 'initialize') {
     return {
       protocolVersion: supportedVersions.includes(params.protocolVersion) ? params.protocolVersion : supportedVersions[0],
@@ -32,11 +32,12 @@ function dispatch(method, params = {}) {
       const args = params.arguments ?? {};
       const props = inputSchema.properties ?? {};
       if (typeof args !== 'object' || Array.isArray(args)
-          || Object.keys(args).some(key => !Object.hasOwn(props, key) || typeof args[key] !== props[key].type)
+          || Object.keys(args).some(key => !Object.hasOwn(props, key)
+            || (Array.isArray(args[key]) ? 'array' : typeof args[key]) !== props[key].type)
           || inputSchema.required?.some(key => !Object.hasOwn(args, key))) {
         throw new Error('工具参数与输入定义不符。');
       }
-      const data = run(args);
+      const data = await run(args);
       return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: data };
     } catch (error) {
       return { content: [{ type: 'text', text: error.message }], isError: true };
@@ -51,7 +52,7 @@ function send(message) {
 
 const connection = createInterface({ input: process.stdin, crlfDelay: Infinity });
 connection.on('close', closeWorkers);
-connection.on('line', line => {
+connection.on('line', async line => {
   let request;
   try {
     request = JSON.parse(line);
@@ -65,7 +66,7 @@ connection.on('line', line => {
   }
   if (!Object.hasOwn(request, 'id')) return;
   try {
-    send({ id: request.id, result: dispatch(request.method, request.params) });
+    send({ id: request.id, result: await dispatch(request.method, request.params) });
   } catch (error) {
     send({ id: request.id, error: { code: error.code ?? -32603, message: error.message } });
   }

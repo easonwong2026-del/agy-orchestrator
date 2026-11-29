@@ -96,6 +96,10 @@ export function prepareCandidate(project, checkActive = () => {}) {
         chmodSync(destination, entry.mode);
       }
     }
+    const entries = [...baseline.entries].map(([name, { kind, fingerprint, mode, index }]) =>
+      [name, { kind, fingerprint, mode, index: index.toString('base64') }]);
+    writeFileSync(join(root, 'baseline.json'), JSON.stringify({ project: baseline.project, head: baseline.head,
+      headName: baseline.headName, entries }), { flag: 'wx', mode: 0o600 });
     return { worktree, baseline };
   } catch (error) {
     try {

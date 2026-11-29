@@ -28,7 +28,7 @@ function sameStat(before, after) {
   return after && ['ino', 'dev', 'size', 'mode', 'mtimeNs', 'ctimeNs'].every(key => before[key] === after[key]);
 }
 
-function snapshot(project, path, remaining) {
+export function snapshot(project, path, remaining = maxBytes) {
   const parts = path.split('/');
   if (parts.some(part => !part || part === '.' || part === '..' || knownPrivate.test(part))) {
     throw new Error(`脏路径包含受限或不可快照的内容：${path}`);

@@ -2,7 +2,7 @@
 
 在 Antigravity 内调用本机 CLI 的工程任务编排插件。按照 PRD 1.1 从 Phase 0 和 M1 开始开发。
 
-当前预览版提供原生插件结构、`/bridge` Skill、MCP stdio、无模型预检和 Codex 连接内只读任务。隔离候选只读流程已在 macOS arm64 的 Antigravity 桌面 App 验证，准确续聊仍待验收。
+当前预览版提供 Antigravity 插件、Codex 连接内任务、按原会话 ID 续聊、隔离候选修复、文件内容核验和受控回写。只读流程已在 macOS arm64 的 Antigravity 桌面 App 验证。
 
 按 [macOS 真机安装与验收说明](INSTALL.md) 安装到临时 Antigravity 项目，再验证 MCP、Codex 只读权限和候选任务。
 
@@ -30,13 +30,15 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 
 `get_settings` 读取持久设置。`start_task` 接受 `project`、`requestId`、`goal` 和可选的 `workspace`。默认 `source` 在源工作树运行，`candidate` 先创建含当前未提交内容的隔离候选工作树，回执提供 `runDirectory` 和 `baselineHead`。用 `get_task` 或 `get_result` 读取终态，或用 `cancel_task` 请求停止。连接内任务在连接断开时请求停止。执行端返回原生终态后仍需主模型复核。落盘内容包含有限的模型摘要和执行证据，原始 stdout、stderr 和提示词保留在运行过程内。命令使用 Codex 的只读沙箱和 `never` 审批策略，外部工具及 provider 按目标宿主实测确认。
 
-`disable` 停止接收该工作树的新任务。未确认归属的任务会阻止新的相关任务。写任务、候选回收、自动恢复入口、原生续聊和回写仍在开发中。候选工作树目前保留给人工检查。
+`resume_task` 默认延续只读模式，复用准确的会话 ID 和目录。经项目确认且显式选择 `mode: "fix"` 时，修复限定在隔离候选。`verify_candidate` 绑定独立提供的文件 SHA-256 预期，`apply_result` 检查候选版本、主工作区漂移和暂存状态。`recover_apply` 按回写记录恢复可确认的文件。候选工作树目前保留给人工检查。
+
+`disable` 停止接收该工作树的新任务。归属未知或回写待恢复时会阻止新的相关任务。当前回写支持已存在目录内的常规文件。严格模式有漂移时受阻并要求重建候选，项目测试的执行及证据还需接入。
 
 ## 里程碑
 
 | 阶段 | 交付范围 | 状态 |
 | --- | --- | --- |
-| Phase 0 | Codex 权限和续聊、AGY 原生完成唤醒、hc launchd 保活 | 已验证首次只读和 App MCP。续聊、唤醒和 hc 待验证 |
+| Phase 0 | Codex 权限和续聊、AGY 原生完成唤醒、hc launchd 保活 | 已验证 App MCP、首次只读、准确续聊及候选写入边界。唤醒和 hc 待验证 |
 | M1 | Codex 连接内运行、方案与任务状态、候选工作树、证据和回写 | 开发中 |
 | M2 | 后台托管、多 CLI、角色路由与人工接管 | 待开发 |
 | M3 | 设置和任务面板、三端验证与终态验收 | 待开发 |
@@ -48,5 +50,6 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 | A13、A14、A19 | 模拟 CLI 覆盖异步、去重与管道。真实 App 会话取得 `preparing` 回执和后续 Codex 终态。 | 派发进程崩溃后的恢复。 |
 | A30、A31、A37、A43 | 模拟 CLI。缺原生终态时受阻、复核与验证单列、执行中取消、常见凭据样例脱敏。 | 真实运行证据、准备阶段取消。 |
 | A25–A28 | 临时 Git 仓库、模拟 CLI 和真实 App。真实 Codex 在隔离候选中读到未提交的测试内容，源文件、HEAD 和暂存内容保持原样。 | 完整覆盖范围及规模测试。 |
-| A01、A02、A21–A24、A44 | macOS arm64、Antigravity 2.36.0、Codex CLI 0.171.0-alpha.13.2。工作区安装发现 `/bridge` 和 MCP，读取真实路径；非交互回合读取成功，Codex 内置 `:read-only` 沙箱拒绝测试写入。 | 续聊、转写、其他后端及版本的行为。 |
+| A01、A02、A21–A24、A44 | macOS arm64、Antigravity 2.36.0、Codex CLI 0.171.0-alpha.13.2。真实 MCP 流程按 ID 续接 A（即使 B 更新），App 中转为候选修复后仍返回 A 的会话 ID 和独有的标记。Codex 路径专用配置实测允许候选内写入、拒绝候选外测试写入。 | 其他后端及版本的行为。 |
+| A32、A34–A36、A40 | 真实 App 的候选验收和回写均通过，主工作区得到预期内容，Git 索引字节和 HEAD 保持不变。真实 CLI 与 MCP 测试验证同文件冲突阻断、无关漂移的默认回写和严格模式阻断。回归测试覆盖验证失效、取消优先、部分失败恢复及保留外部新编辑。 | 严格模式自动重建和项目命令验证，以及真实宿主进程强退后的恢复。 |
 | A15、A16、A20、A48 | 源码预检保留对应能力状态。 | 在 AGY 实测 hc launchd 和原生完成唤醒。 |
