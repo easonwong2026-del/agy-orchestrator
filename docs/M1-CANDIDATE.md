@@ -156,6 +156,12 @@ SHA-256  858f31fc325d75425fc5e7f577b47b22fda089d4df3f4863cf05639b4f18aaa3
 (cd dist && shasum -a 256 -c agy-orchestrator-0.10.0.tar.gz.sha256)
 ```
 
+候选 Release（标记为 prerelease，仅用于目标 Mac 验收）：
+
+```text
+https://github.com/easonwong2026-del/agy-orchestrator/releases/tag/v0.10.0-m1-candidate.1
+```
+
 本机已用该归档解压并执行 `install-local.mjs` 到临时目录，确认 `plugin.json` 为 `0.10.0`、`mcp_config.json` 被改写为绝对 Node 路径且包含数据目录与托管安装标记。此验证不等于 Antigravity 已加载该候选包。
 
 安装、升级与回滚步骤见 [INSTALL.md](../INSTALL.md) 的“候选包安装、升级与回滚”。安装后必须重新调用 `capabilities` 和 `get_settings`，确认实际加载版本、数据目录、Codex 路径和目标工作树。
