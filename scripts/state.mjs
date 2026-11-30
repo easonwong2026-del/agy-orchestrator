@@ -4,6 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { dataDirectory } from './data-directory.mjs';
 import { executable } from './doctor.mjs';
+import { isProcess, processRecord } from './process-ownership.mjs';
 
 export function gitOutput(project, args, options = {}) {
   const git = executable('git');
@@ -235,6 +236,128 @@ export function openState() {
         PRAGMA user_version = 15;
       `);
     }
+    if (user_version < 16) {
+      const columns = table => new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
+      const addColumn = (table, name, definition) => {
+        if (!columns(table).has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+      };
+      addColumn('projects', 'takeover_path', 'TEXT');
+      addColumn('projects', 'takeover_version', 'TEXT');
+      addColumn('tasks', 'runner_process', 'TEXT');
+      addColumn('tasks', 'cli_process', 'TEXT');
+      addColumn('tasks', 'launch_state', 'TEXT');
+      addColumn('tasks', 'control_version', 'INTEGER');
+      addColumn('tasks', 'repair_round', 'INTEGER NOT NULL DEFAULT 0');
+      addColumn('tasks', 'takeover_id', 'TEXT');
+      addColumn('control', 'process', 'TEXT');
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS terminals (
+          id TEXT PRIMARY KEY,
+          project TEXT NOT NULL,
+          backend TEXT NOT NULL,
+          pid INTEGER,
+          process TEXT,
+          control_ref TEXT,
+          control_version INTEGER,
+          takeover_id TEXT,
+          state TEXT NOT NULL CHECK (state IN ('running', 'exited', 'unknown')),
+          started_at INTEGER NOT NULL,
+          ended_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS terminals_project ON terminals(project, started_at DESC);
+        CREATE TABLE IF NOT EXISTS takeovers (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(id),
+          project TEXT NOT NULL,
+          candidate TEXT,
+          session_id TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN
+            ('stopping', 'stopped', 'resuming', 'manual', 'returning', 'returned', 'blocked', 'cancelled')),
+          control_version INTEGER NOT NULL,
+          terminal_id TEXT,
+          reason TEXT NOT NULL,
+          audit TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS takeovers_task ON takeovers(task_id, created_at DESC);
+        CREATE TABLE IF NOT EXISTS workflow_launches (
+          task_id TEXT PRIMARY KEY,
+          workflow_id TEXT NOT NULL,
+          at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS workflow_launches_workflow ON workflow_launches(workflow_id);
+        DROP TABLE IF EXISTS dispatch_conflicts;
+        CREATE TABLE dispatch_conflicts AS SELECT * FROM dispatches WHERE 0;
+        ALTER TABLE dispatch_conflicts ADD COLUMN archived_at INTEGER;
+        INSERT INTO dispatch_conflicts
+          SELECT d.*, unixepoch() * 1000 FROM dispatches d
+          WHERE d.rowid NOT IN (SELECT MIN(rowid) FROM dispatches GROUP BY project, request_id);
+        DELETE FROM dispatches
+          WHERE rowid NOT IN (SELECT MIN(rowid) FROM dispatches GROUP BY project, request_id);
+        DROP INDEX IF EXISTS dispatches_project;
+        DROP TABLE IF EXISTS dispatches_v15;
+        ALTER TABLE dispatches RENAME TO dispatches_v15;
+        CREATE TABLE dispatches (
+          id TEXT PRIMARY KEY,
+          project TEXT NOT NULL,
+          backend TEXT NOT NULL,
+          channel TEXT NOT NULL CHECK (channel IN ('terminal', 'runner')),
+          request_id TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          task_id TEXT,
+          state TEXT NOT NULL CHECK (state IN ('queued', 'maybe_sent', 'confirmed', 'failed', 'cancelled', 'unknown')),
+          owner TEXT NOT NULL,
+          ui_state TEXT,
+          session_id TEXT,
+          operator_ack_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          plan TEXT,
+          claimed_at INTEGER,
+          claimed_by TEXT,
+          UNIQUE(project, request_id)
+        );
+        INSERT INTO dispatches (id, project, backend, channel, request_id, digest, task_id, state, owner, ui_state,
+          session_id, operator_ack_at, created_at, updated_at, plan)
+          SELECT id, project, backend, channel, request_id, digest, task_id, state, owner, ui_state,
+            session_id, operator_ack_at, created_at, updated_at, plan FROM dispatches_v15;
+        DROP TABLE dispatches_v15;
+        CREATE INDEX dispatches_project ON dispatches(project, created_at DESC);
+        PRAGMA user_version = 16;
+      `);
+      const active = db.prepare(`SELECT id, project, state, runner_pid, cli_pid, heartbeat_at, created_at, stop
+        FROM tasks WHERE state IN ('preparing', 'running', 'stopping', 'unknown')`).all();
+      for (const row of active) {
+        const runner = processRecord(row.runner_pid);
+        const cli = processRecord(row.cli_pid);
+        if (runner) db.prepare('UPDATE tasks SET runner_process = ? WHERE id = ?').run(JSON.stringify(runner), row.id);
+        if (cli) db.prepare('UPDATE tasks SET cli_process = ? WHERE id = ?').run(JSON.stringify(cli), row.id);
+        const current = db.prepare('SELECT * FROM control WHERE scope = ?').get(`project:${row.project}`);
+        if (current) {
+          if (current.ref === row.id) db.prepare('UPDATE tasks SET control_version = ? WHERE id = ?').run(current.version, row.id);
+          else db.prepare("UPDATE tasks SET state = 'unknown' WHERE id = ? AND state <> 'unknown'").run(row.id);
+          continue;
+        }
+        const live = Boolean((runner && isProcess(runner)) || (cli && isProcess(cli)));
+        const held = live && row.state !== 'unknown' && row.heartbeat_at && Date.now() - row.heartbeat_at < 6000;
+        const { version } = db.prepare(`INSERT INTO control_versions (scope, version) VALUES (?, 1)
+          ON CONFLICT(scope) DO UPDATE SET version = version + 1 RETURNING version`).get(`project:${row.project}`);
+        db.prepare(`INSERT INTO control (scope, project, kind, ref, owner, version, state, acquired_at, heartbeat_at, process)
+          VALUES (?, ?, 'runner', ?, 'migration', ?, ?, ?, ?, ?)`)
+          .run(`project:${row.project}`, row.project, row.id, version, held ? 'held' : 'unknown',
+            row.created_at ?? Date.now(), row.heartbeat_at ?? Date.now(),
+            JSON.stringify({ migrated: true, runner, cli }));
+        db.prepare('UPDATE tasks SET control_version = ?, state = ? WHERE id = ?')
+          .run(version, held ? row.state : 'unknown', row.id);
+      }
+      // A send that was in flight when the old control process stopped must never be replayed.
+      db.exec(`UPDATE dispatches SET state = 'unknown', updated_at = unixepoch() * 1000
+        WHERE state = 'maybe_sent' AND (
+          task_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.id = dispatches.task_id
+            AND tasks.state IN ('preparing', 'running', 'stopping'))
+        )`);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -245,8 +368,11 @@ export function openState() {
 }
 
 export function settings(db, project) {
-  const saved = db.prepare('SELECT enabled, revision, review_path, review_version, fix_enabled FROM projects WHERE project = ?').get(project);
+  const saved = db.prepare(`SELECT enabled, revision, review_path, review_version, fix_enabled,
+    takeover_path, takeover_version FROM projects WHERE project = ?`).get(project);
   return { project, enabled: saved?.enabled === 1, version: saved?.revision ?? 0, backend: 'codex', mode: 'review',
     confirmedReview: saved?.review_path ? { path: saved.review_path, version: saved.review_version } : null,
-    fixEnabled: saved?.fix_enabled === 1 };
+    fixEnabled: saved?.fix_enabled === 1,
+    takeover_path: saved?.takeover_path ?? null, takeover_version: saved?.takeover_version ?? null,
+    confirmedTakeover: saved?.takeover_path ? { path: saved.takeover_path, version: saved.takeover_version } : null };
 }

@@ -4,6 +4,38 @@
 
 在源码目录执行 `npm ci` 和 `npm run install:local`，再打开 Antigravity 新会话。安装器会把插件放到本机插件目录，并记录运行时、已安装的 CLI 路径和数据目录。更新后如果仍加载旧工具，先退出该插件的活动终端并结束活动任务，再重启 Antigravity。
 
+### 候选包安装、升级与回滚
+
+候选包由 `npm run package` 生成，校验和与文件名写入 `dist/agy-orchestrator-<version>.tar.gz.sha256`。先从本机终端解压并核对绝对路径，再运行安装器。安装器会拒绝替换非本安装器管理的目录；升级前如仍有活动或未知任务会直接失败。
+
+```sh
+AGY_VERSION="$(node -p 'require("./plugin.json").version')"
+(cd dist && shasum -a 256 -c "agy-orchestrator-$AGY_VERSION.tar.gz.sha256")
+AGY_PLUGIN_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/agy-candidate.XXXXXX")"
+tar -xzf "dist/agy-orchestrator-$AGY_VERSION.tar.gz" -C "$AGY_PLUGIN_STAGE"
+node "$AGY_PLUGIN_STAGE/scripts/install-local.mjs" \
+  "$HOME/.gemini/config/plugins/agy-orchestrator"
+```
+
+升级前保留旧插件目录和 SQLite 快照；回滚时先停止任务、移走新目录，再恢复旧目录与同一批数据文件。不要用旧代码打开正在运行的新版本数据库。
+
+```sh
+AGY_TARGET="$HOME/.gemini/config/plugins/agy-orchestrator"
+AGY_DATA="${AGY_ORCHESTRATOR_DATA_DIR:-$HOME/.gemini/antigravity/plugin_data/agy-orchestrator}"
+AGY_STAMP="$(date +%Y%m%d%H%M%S)"
+AGY_BACKUP="$HOME/.gemini/antigravity/agy-orchestrator-backups/$AGY_STAMP"
+mkdir -p "$AGY_BACKUP"
+cp -R "$AGY_TARGET" "$AGY_BACKUP/plugin"
+cp "$AGY_DATA/orchestrator-v1.sqlite" "$AGY_BACKUP/orchestrator-v1.sqlite"
+
+# 回滚：先结束所有任务与终端，再执行
+mv "$AGY_TARGET" "$AGY_TARGET.failed-$AGY_STAMP"
+cp -R "$AGY_BACKUP/plugin" "$AGY_TARGET"
+cp "$AGY_BACKUP/orchestrator-v1.sqlite" "$AGY_DATA/orchestrator-v1.sqlite"
+```
+
+回滚后重启 Antigravity，并重新调用 `capabilities` 和 `get_settings` 确认实际加载版本与数据目录。
+
 ### 交互式 CLI 终端
 
 把安装器显示的 `dataDirectory` 和工作树绝对路径填入下方命令。之前已启用的工作树可直接使用。
@@ -15,7 +47,7 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs enable /absolute/pr
 1. 在 Antigravity 左侧插件菜单打开 **CLI 终端**，或在会话右侧点 **＋ → Plugins → CLI 终端**。选择工作树和已安装的 Codex、Claude Code 或 CodeBuddy，点击 **启动终端**。
 2. 在终端里输入只读请求，例如让 CLI 返回当前目录名。确认能看到实时响应，拖动面板时 CLI 界面会随窗口调整。可用 CLI 原生按键或命令中断、续聊、确认权限以及退出。
 3. 切到其他页面再打开 **CLI 终端**。应能看到上一条指令，并能在原会话中接着输入。插件 MCP 服务重启会结束其终端进程。需要恢复历史会话时，请用 CLI 自带的恢复功能。
-4. 在同一个 Antigravity 项目的对话里说「派给 Codex 在 CLI 终端里只读检查当前项目」。如果 Codex 尚未运行，面板应直接显示新启动的 CLI 和它收到的任务。如果终端已经运行，展开 **Antigravity 派活**，在 CLI 的提示词输入区就绪时粘贴并按 Enter，任务会用当前会话执行。Claude Code 和 CodeBuddy 也使用粘贴流程。
+4. 普通工程任务默认让主模型调用 `start_task`，由托管 runner 执行，不需要用户粘贴或按 Enter。只有用户明确要求人工终端、一次性终端派工或接管时，才使用 **Antigravity 派活** 的粘贴流程。
 
 交互终端在所选工作树直接启动 CLI，使用它自身的账号、配置和权限。插件在内存中保留最近的终端输出用于重连，CLI 自身的会话保存规则继续生效。
 
@@ -28,6 +60,16 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs enable /absolute/pr
 在设置了 `PLUGIN_DATA` 的本机终端，用 `node scripts/configure.mjs set-default codex` 设置全局默认。在命令末尾加工作树绝对路径可设置项目覆盖。用 `plan [项目路径]` 查看生效来源、版本和就绪状态，用 `reset-default [项目路径]` 清除对应范围的设置。对话中如需临时指定，在派活请求里明确所选 CLI 即可。
 
 M1 的运行端为 Codex。可以提前保存 Claude Code 或 CodeBuddy，派活时会报告该执行端尚未就绪。保存偏好与启用项目、确认只读和确认候选修复分别生效。隔离审核任务保留登记时的方案，续聊沿用原会话。Session Pin 需要宿主提供可验证的会话身份，当前 MCP 接口会报告未就绪。
+
+### 人工接管
+
+接管能力默认关闭。`codex resume --help` 必须实际列出准确会话参数，操作者还应确认该版本的原生交互恢复行为。确认只绑定指定路径和版本；参数存在本身不等于真机能力已通过。
+
+```sh
+PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-takeover /absolute/project /absolute/codex
+```
+
+受管任务先用 `takeover_task` 停止并确认 runner/CLI 退出，再用 `takeover_resume` 在同一候选目录执行 `codex resume <SESSION_ID>`。人工控制期间，自动 `start_task`、续聊修复、验证和回写都会因同一占用受阻。操作者结束人工会话后调用 `takeover_return`；只有人工会话确认退出、候选重新审计完成，旧验证和回写授权才会作废并释放控制。若恢复能力未确认或退出无法核实，保持接管关闭或控制未知，不自动抢回。
 
 ### 托管测试
 

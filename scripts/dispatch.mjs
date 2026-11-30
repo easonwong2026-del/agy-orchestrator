@@ -9,6 +9,7 @@ const pattern = /^[a-f0-9]{64}$/;
 export const digestOf = text => createHash('sha256').update(text).digest('hex');
 
 export function insertDispatch(db, { project, backend, requestId, digest, channel, taskId = null, owner, uiState = 'queued', plan = null, at = Date.now() }) {
+  if (typeof project !== 'string' || !project) throw new Error('派工缺少工作树。');
   if (!pattern.test(digest ?? '')) throw new Error('派工摘要无效。');
   if (!channels.includes(channel)) throw new Error('派工通道无效。');
   if (!/^[a-zA-Z0-9_-]{8,100}$/.test(requestId ?? '')) throw new Error('派工 requestId 无效。');
@@ -51,14 +52,21 @@ export function findDispatch(db, project, requestId, channel) {
     .get(project, requestId, channel) ?? null;
 }
 
+export function findDispatchByRequest(db, project, requestId) {
+  return db.prepare('SELECT * FROM dispatches WHERE project = ? AND request_id = ?')
+    .get(project, requestId) ?? null;
+}
+
 // Only the caller that wins this transition may perform the external side effect.
-export function claimSend(db, id, at = Date.now()) {
-  const changed = db.prepare("UPDATE dispatches SET state = 'maybe_sent', updated_at = ? WHERE id = ? AND state = 'queued'").run(at, id);
+export function claimSend(db, id, { at = Date.now(), by = null } = {}) {
+  if (typeof at !== 'number') throw new Error('派工领取时间无效。');
+  const changed = db.prepare(`UPDATE dispatches SET state = 'maybe_sent', claimed_at = ?, claimed_by = ?, updated_at = ?
+    WHERE id = ? AND state = 'queued'`).run(at, by === null ? null : String(by), at, id);
   return changed.changes ? dispatch(db, id) : null;
 }
 
 export function markMaybeSent(db, id, at = Date.now()) {
-  const row = claimSend(db, id, at);
+  const row = claimSend(db, id, { at });
   if (row) return row;
   const current = dispatch(db, id);
   if (current.state === 'maybe_sent') return current;
@@ -77,6 +85,19 @@ export function markConfirmed(db, id, sessionId, { expectedSession = null, at = 
     return row;
   }
   throw new Error(`派工处于 ${row.state}，没有原生回执不能确认。`);
+}
+
+export function cancelDispatch(db, id, { at = Date.now() } = {}) {
+  const changed = db.prepare(`UPDATE dispatches SET state = 'cancelled', updated_at = ?
+    WHERE id = ? AND state IN ('queued', 'maybe_sent')`).run(at, id);
+  return changed.changes > 0;
+}
+
+export function cancelTaskDispatches(db, taskIds, at = Date.now()) {
+  if (!Array.isArray(taskIds) || !taskIds.length) return 0;
+  const placeholders = taskIds.map(() => '?').join(', ');
+  return db.prepare(`UPDATE dispatches SET state = 'cancelled', updated_at = ?
+    WHERE task_id IN (${placeholders}) AND state = 'queued'`).run(at, ...taskIds).changes;
 }
 
 export function markDispatchState(db, id, state, at = Date.now()) {

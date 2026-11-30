@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { claimControl, inspectControl, manualRelease, releaseControl, retainControl } from '../scripts/control.mjs';
+import { processRecord } from '../scripts/process-ownership.mjs';
 import { openState } from '../scripts/state.mjs';
 
 function fixture(t) {
@@ -76,15 +77,16 @@ test('two separate processes claim one worktree and only one wins', async t => {
 test('manual release refuses live processes and records an audited reason', t => {
   const { db } = fixture(t);
   const held = claim(db, 'owner-a', 'ref-live');
+  const self = processRecord(process.pid);
   db.prepare("INSERT INTO projects (project, enabled, revision) VALUES ('/fixture/project', 1, 1)").run();
-  db.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state, runner_pid)
-    VALUES ('ref-live', '/fixture/project', 'request-live', 'digest', 'owner', 1, 'v', ?, 'running', ?)`)
-    .run(Date.now() + 60000, process.pid);
+  db.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
+    runner_pid, runner_process) VALUES ('ref-live', '/fixture/project', 'request-live', 'digest', 'owner', 1, 'v', ?,
+    'running', ?, ?)`).run(Date.now() + 60000, process.pid, JSON.stringify(self));
   assert.throws(() => manualRelease(db, { project: '/fixture/project', ref: 'ref-live',
     version: held.record.version, reason: 'operator check' }), /活动进程/);
   assert.equal(inspectControl(db, '/fixture/project').ref, 'ref-live');
 
-  db.prepare("UPDATE tasks SET runner_pid = NULL WHERE id = 'ref-live'").run();
+  db.prepare("UPDATE tasks SET runner_pid = NULL, runner_process = NULL WHERE id = 'ref-live'").run();
   const released = manualRelease(db, { project: '/fixture/project', ref: 'ref-live',
     version: held.record.version, reason: 'operator confirmed no process' });
   assert.equal(released.released, true);
@@ -96,4 +98,19 @@ test('manual release refuses live processes and records an audited reason', t =>
   assert.equal(audit.resolution, 'process_absent');
   assert.throws(() => manualRelease(db, { project: '/fixture/project', ref: 'ref-live',
     version: held.record.version, reason: 'x' }), /没有占用/);
+});
+
+test('a finished apply journal does not keep its server process as a live owner', t => {
+  const { db } = fixture(t);
+  const held = claimControl(db, { project: '/fixture/project', kind: 'apply', ref: 'apply-1', owner: 'owner-a' });
+  db.prepare("INSERT INTO projects (project, enabled, revision) VALUES ('/fixture/project', 1, 1)").run();
+  db.prepare(`INSERT INTO integrations (id, task_id, project, version, pid, state, journal)
+    VALUES ('apply-1', 'task-1', '/fixture/project', ?, ?, 'needs_recovery', ?)`)
+    .run('v'.repeat(64), process.pid, JSON.stringify({ process: processRecord(process.pid), processActive: false,
+      files: [], directories: [], cursor: 0 }));
+  const released = manualRelease(db, { project: '/fixture/project', ref: 'apply-1',
+    version: held.record.version, reason: 'apply journal marked finished' });
+  assert.equal(released.released, true);
+  assert.equal(released.resolution, 'process_absent');
+  assert.equal(inspectControl(db, '/fixture/project'), null);
 });

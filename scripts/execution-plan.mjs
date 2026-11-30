@@ -1,4 +1,5 @@
 import { capabilities } from './doctor.mjs';
+import { takeoverAuthorization } from './takeover-authority.mjs';
 
 const backends = ['codex', 'claude', 'codebuddy'];
 export const backendInput = { type: 'string', enum: backends };
@@ -92,6 +93,12 @@ export function activePlanSettings(db, profile) {
     readiness: codex ? {
       status: codex.execParameters ? 'parameters_available' : 'unavailable',
       ...(profile && { reviewAuthorized: profile.enabled && reviewAuthorization(profile, codex) !== null }),
+      ...(profile && { takeover: {
+        status: !codex.takeoverParameters ? 'parameters_unavailable'
+          : takeoverAuthorization(profile, codex) ? 'authorized' : 'confirmation_required',
+        command: codex.takeoverCommand,
+        authorized: takeoverAuthorization(profile, codex),
+      } }),
     } : { status: 'not_ready', reason: 'backend_pending_m2' },
   };
 }

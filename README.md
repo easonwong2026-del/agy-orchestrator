@@ -2,12 +2,13 @@
 
 在 Antigravity 内调用本机 CLI 的工程任务编排插件。产品目标和后续开发以 [PRD v1.3](docs/PRD.md) 为准，当前处于 Phase 0 和 M1 收口阶段。
 
-当前预览版可在 Antigravity 面板直接操作本机 CLI，也提供 Codex 只读任务、按原会话 ID 续聊、隔离候选修复、文件内容核验和受控回写。
+当前候选版本为 **0.10.0**，可在 Antigravity 面板直接操作本机 CLI，也提供 Codex 只读任务、按原会话 ID 续聊、隔离候选修复、真实验证、受控回写、统一占用、预算与人工接管状态机。候选版本只有真机任务历史，不等同于 M1 已通过；本机模拟验收与真实宿主待验收项见 [M1 候选实现基线](docs/M1-CANDIDATE.md)。
 
 ## 项目文档
 
 - [完整 PRD v1.3](docs/PRD.md)：默认 Google 主模型编排、执行方案与 Session Pin、双通道、26 项功能需求、48 条终态验收、复用优先与不重复开发清单、本仓库模块地图与外部实现定位、PR 推进顺序及每个 PR 的复用说明模板。
 - [Phase 0 目标 Mac 能力探针](docs/PHASE0.md)：先确认原生完成唤醒、Codex 权限与准确续聊、可选 hc launchd 的实际边界。
+- [M1 候选实现基线](docs/M1-CANDIDATE.md)：B3/C 实现、SQLite schema v16、参考源码对照、A01–A48 验收矩阵、安装候选包与真实宿主待验收项。
 - [当前安装与验收记录](INSTALL.md)：现有版本的操作方式与验证说明。
 
 PRD 描述目标规格，本文下方描述当前预览版；文档更新不表示 M1 或全部验收已完成。
@@ -16,7 +17,9 @@ PRD 描述目标规格，本文下方描述当前预览版；文档更新不表�
 
 在 Antigravity 左侧插件菜单打开 **CLI 终端**，选择已启用的 Git 工作树和已安装的 CLI，点击 **启动终端**。续聊、权限确认、修改、中断和退出都在 CLI 自己的界面操作。只要插件 MCP 服务保持运行，重新打开面板即可接回原来的终端。
 
-在已启用的 Antigravity 项目里直接提出工程目标即可：普通任务默认交给托管 runner，用户不需要粘贴提示词或按 Enter。只有登录、原生设置、人工操作或接管时才打开 CLI 终端，并按面板提示粘贴和提交。
+在已启用的 Antigravity 项目里直接提出工程目标即可：普通任务默认通过 `start_task` 交给托管 runner，用户不需要粘贴提示词或按 Enter。`open_terminal` 只用于登录、原生设置、人工查看、一次性显式终端派工或接管。修复任务使用 `workspace: "candidate"` 的隔离候选，`resume_task` 只在明确 `mode: "fix"` 时进入候选修改。
+
+人工接管默认关闭。操作者先用本机 `configure.mjs confirm-takeover` 确认准确 Codex 路径和版本；`takeover_task` 会先停止当前受管 run 并确认进程退出，再用 `codex resume <SESSION_ID>` 在同一候选目录恢复原生会话。人工控制期间自动派对、返修、验证和回写全部受阻。`takeover_return` 确认人工会话退出、重新审计候选并作废旧验证/授权后，才释放控制。
 
 在 macOS 上运行 `npm ci` 和 `npm run install:local` 可将插件安装到 Antigravity 本机插件目录，并固定当前 Node 和已找到的 CLI 路径。启用按 Git 工作树生效。首次配置见 [安装与启用](INSTALL.md)。
 
@@ -67,8 +70,8 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 
 | 阶段 | 交付范围 | 状态 |
 | --- | --- | --- |
-| Phase 0 | Codex 权限和续聊、AGY 原生完成唤醒、hc launchd 保活 | 已验证 App MCP、首次只读、准确续聊及候选写入边界。唤醒和 hc 待验证 |
-| M1 | Codex 默认编排收口、持久方案与 Pin、统一两通道归属、真实验证与安全回写 | 开发中；差异模块（PR #2）已合并，M1-01～M1-04 未开工 |
+| Phase 0 | Codex 权限和续聊、AGY 原生完成唤醒、hc launchd 保活 | App MCP、首次只读、准确续聊及候选写入边界已记录；唤醒和 hc 待真机验证 |
+| M1 | Codex 默认编排收口、持久方案与 Pin、统一两通道归属、真实验证、安全回写、B3 接管与 C 预算/恢复 | 代码与模拟验收完成，候选包 0.10.0；PR #9 待合并，目标 Mac 待验收 |
 | M2 | 多 CLI 适配、角色路由、跨 CLI 候选审查；宿主支持时接入原生完成唤醒 | 待开发；唤醒能力先在 Phase 0 探测 |
 | M3 | 可选 hc 后台、通知与复核体验、终态验收记录收口 | 按需推进；未实现或不支持不计通过 |
 
@@ -82,5 +85,6 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 | A01、A02、A21–A24、A44 | macOS arm64、Antigravity 2.36.0、Codex CLI 0.171.0-alpha.13.2。真实 MCP 流程按 ID 续接 A（即使 B 更新），App 中转为候选修复后仍返回 A 的会话 ID 和独有的标记。Codex 路径专用配置实测允许候选内写入、拒绝候选外测试写入。 | 其他后端及版本的行为。 |
 | A32、A34–A36、A40 | 真实 App 的候选验收和回写均通过，主工作区得到预期内容，Git 索引字节和 HEAD 保持不变。真实 CLI 与 MCP 测试验证同文件冲突阻断、无关漂移的默认回写和严格模式阻断。回归测试覆盖验证失效、取消优先、部分失败恢复及保留外部新编辑。 | 严格模式自动重建和项目命令验证，以及真实宿主进程强退后的恢复。 |
 | A12、A45 | Antigravity 2.36.0 真机。全局安装后从面板直接启动真实 Codex、自动观察阶段和原生返回结果、停止另一个任务，重开后读取持久记录。回归测试检查 MCP UI 资源和按任务游标读取事件。 | 跨宿主界面和版本兼容性。 |
+| A11、A18、A33、A37、A38、A39 | 模拟 CLI、真实 SQLite、独立 MCP/worker 进程：两并发上限、20/60 分钟、8 次启动、两轮返修、取消后迟到启动不执行、runner 强退保留占用并在重启后对账。接管覆盖能力门禁、停止确认、`codex resume`、人工期间阻断自动验证/回写、归还后旧证据失效。 | 真实 AGY/Codex 接管、真实宿主重启与预算到期验收。 |
 | A15、A16、A20、A48 | 源码预检保留对应能力状态。 | 在 AGY 实测 hc launchd 和原生完成唤醒。 |
 
