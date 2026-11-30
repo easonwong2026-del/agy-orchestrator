@@ -5,7 +5,7 @@ import { acquireControl, assertControl, inspectControl, releaseControl, transfer
 import { sessionIdPattern } from './codex-review.mjs';
 import { taskDiff } from './diff.mjs';
 import { capabilities } from './doctor.mjs';
-import { isProcess, parseProcessRecord } from './process-ownership.mjs';
+import { isProcess, parseProcessRecord, pidAlive } from './process-ownership.mjs';
 import { recordEvent } from './progress.mjs';
 import { gitOutput, openState, projectRoot, settings } from './state.mjs';
 import { openManualSession, sessionView, stopSession } from './terminal.mjs';
@@ -59,9 +59,13 @@ function candidateDirectory(task) {
   return task.run_directory;
 }
 
-function liveTaskProcess(task) {
-  return [parseProcessRecord(task.runner_process), parseProcessRecord(task.cli_process)]
-    .some(record => record && isProcess(record));
+export function taskProcessLive(task) {
+  const runner = parseProcessRecord(task.runner_process);
+  const cli = parseProcessRecord(task.cli_process);
+  return Boolean((runner && isProcess(runner))
+    || (cli && isProcess(cli))
+    || (!runner && pidAlive(task.runner_pid))
+    || (!cli && pidAlive(task.cli_pid)));
 }
 
 function record(database, { task, takeoverId, controlVersion, state: next, terminalId = null, reason: why, audit = null }) {
@@ -78,7 +82,7 @@ function fresh(database, taskId) {
 
 function stopConfirmed(database, takeover) {
   const task = taskRow(database, takeover.task_id);
-  if (liveTaskProcess(task)) return false;
+  if (taskProcessLive(task)) return false;
   const control = inspectControl(database, takeover.project);
   return Boolean(control && control.ref === takeover.task_id && control.version === takeover.control_version
     && ['held', 'unknown'].includes(control.state) && !active.has(task.state));
@@ -141,7 +145,7 @@ export async function requestTakeover(database, { project, taskId, reason: why, 
     const current = await awaitStop(database, database.prepare('SELECT * FROM takeovers WHERE id = ?').get(takeoverId), waitMs);
     return takeoverView(current);
   }
-  if (liveTaskProcess(task)) throw new Error('原任务仍有活动进程但没有控制记录，请先恢复对账。');
+  if (taskProcessLive(task)) throw new Error('原任务仍有活动进程但没有控制记录，请先恢复对账。');
   const held = acquireControl(database, { project, kind: 'manual', ref: taskId, owner: `takeover:${takeoverId}` });
   if (!held.claimed) throw new Error(`工作树已有活动占用：${held.current.kind}。`);
   try {
@@ -205,7 +209,7 @@ export async function returnTakeover(database, { project, takeoverId, reason: wh
     }
   }
   const task = taskRow(database, takeover.task_id);
-  if (liveTaskProcess(task)) throw new Error('原任务仍有活动进程，不能归还自动控制。');
+  if (taskProcessLive(task)) throw new Error('原任务仍有活动进程，不能归还自动控制。');
   database.exec('BEGIN IMMEDIATE');
   try {
     const control = inspectControl(database, project);
@@ -249,7 +253,7 @@ export function takeoverStatus({ project: path, takeoverId }) {
   const project = projectRoot(path);
   const row = rowOf(state(), project, takeoverId);
   const task = taskRow(state(), row.task_id);
-  return { ...takeoverView(row), taskState: task.state, live: liveTaskProcess(task),
+  return { ...takeoverView(row), taskState: task.state, live: taskProcessLive(task),
     control: inspectControl(state(), project) };
 }
 

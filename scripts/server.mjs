@@ -91,7 +91,10 @@ function send(message) {
 }
 
 const connection = createInterface({ input: process.stdin, crlfDelay: Infinity });
-connection.on('close', () => { closeTerminals(); closeWorkers(); });
+connection.on('close', () => {
+  closeWorkers();
+  void closeTerminals().catch(error => console.error(`终端关闭对账失败：${error.message}`));
+});
 connection.on('line', async line => {
   let request;
   try {

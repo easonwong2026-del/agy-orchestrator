@@ -1,5 +1,5 @@
 import { isAbsolute } from 'node:path';
-import { isProcess, parseProcessRecord } from './process-ownership.mjs';
+import { isProcess, parseProcessRecord, pidAlive } from './process-ownership.mjs';
 
 const scopeOf = project => `project:${project}`;
 const kinds = new Set(['runner', 'verify', 'apply', 'terminal', 'manual', 'takeover']);
@@ -141,11 +141,6 @@ export function recordControlProcess(db, { project, ref, version, process }) {
     .run(JSON.stringify(process), Date.now(), scopeOf(project), ref, version);
 }
 
-function rawProcessAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid < 2) return false;
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
-}
-
 function evidenceProcess(value, commandIncludes) {
   const record = parseProcessRecord(value);
   if (!record) return false;
@@ -183,7 +178,7 @@ function processEvidence(db, row) {
 }
 
 function liveEvidence(evidence) {
-  return evidence.filter(item => item.owned || rawProcessAlive(item.pid));
+  return evidence.filter(item => item.owned || pidAlive(item.pid));
 }
 
 // Manual release only after the operator records why. A verified live owner

@@ -1,4 +1,4 @@
-# M1 候选实现基线（0.10.0）
+# M1 候选实现基线（0.10.1）
 
 > 状态：**可安装候选版本，不是真机验收通过记录**。  
 > 基线：`main` 为 `9c66f117da5df4f65564785b13b707f4aa227fc4`；PR #9 起始 HEAD 为 `6d4b56e70fc02b93b098a54a6978709d6f949fa5`。  
@@ -13,6 +13,8 @@
 - `control` 是 runner、PTY、verify、apply、takeover 和恢复的唯一工作树占用。所有入口共用版本号、引用、进程指纹和人工解除审计。
 - `dispatches` 以 `UNIQUE(project, request_id)` 跨通道去重，保留 `queued → maybe_sent → confirmed` 意图/回执，发送资格通过 `claimSend` 原子领取；不确定发送不自动重放。
 - `process-ownership.mjs` 使用 PID、PGID、启动时间和命令行指纹判断进程归属，避免仅凭 PID 释放或误杀复用进程。
+- 只有原始 PID、没有指纹的恢复与接管入口会把存活 PID 视为未核对占用，不再把“无法证明已退出”误判成可释放。
+- 终端服务关闭时先保留占用，再停止 PTY；只有在退出确认后才释放普通终端，无法确认则保留未知占用。
 - 迁移时归档旧跨通道重复派工，并对活动任务和控制权做首次对账。
 
 ### 1.2 B3 人工接管
@@ -31,7 +33,7 @@
 - workflow 总时限 60 分钟，单 run 20 分钟；续聊沿用原 workflow 截止时间。
 - 每个 workflow 最多 8 次模型 CLI 启动，`workflow_launches` 在派发前预留，`task_id` 幂等去重。
 - 同一 workflow 最多两轮自动返修；第三轮在创建任务前拒绝。
-- 全局并发上限 2，计入活动任务和 `applying` 回写阶段；同一工作树仍由统一占用保证单写者。
+- 全局并发上限 2，计入活动任务和 `applying` 回写阶段；创建、worker 启动前、托管验证和回写入口都执行重检，同一工作树仍由统一占用保证单写者。
 - 取消覆盖 runner、verify stage、相关 terminal、takeover 与派工；启动事务前、领取发送后和 spawn 后都复核停止意图。
 - worker/runner 异常退出时不重放写入：CLI 仍存活则保留未知占用，重启对账；进程证据消失后才标记中断/取消并释放。
 - `recover_task` 和 `recover_apply` 使用进程指纹与 journal 完成标记，不依赖陈旧 PID。
@@ -55,11 +57,11 @@
 
 | 范围 | 测试入口 | 结果 |
 | --- | --- | --- |
-| 统一占用、派工去重、跨进程领取、结束回写不误占 | `test/control.test.mjs`、`test/dispatch.test.mjs` | 通过（模拟/真实 SQLite） |
+| 统一占用、派工去重、跨进程领取、未知 PID 阻止恢复、终端关闭对账、结束回写不误占 | `test/control.test.mjs`、`test/dispatch.test.mjs`、`test/limits.test.mjs`、`test/terminal.test.mjs` | 通过（模拟/真实 SQLite） |
 | schema v16、迁移、执行方案持久化 | `test/execution-plan.test.mjs`、`test/baseline.test.mjs` | 通过 |
 | 只读、续聊、候选修复、托管验证、回写与恢复 | `test/tasks.test.mjs`、`test/writeback-directories.test.mjs` | 通过（模拟 CLI / 临时 Git） |
 | B3 接管状态机、能力门禁、停止确认、原生 resume、人工期间阻断、归还作废旧证据 | `test/takeover.test.mjs` | 通过（模拟 CLI + 真实 PTY/SQLite/MCP） |
-| 两并发、20/60 分钟、8 次启动、两轮返修、迟到启动、runner 强退与重启对账 | `test/limits.test.mjs` | 通过（模拟 CLI、独立 worker、真实 SQLite/MCP） |
+| 两并发、跨项目回写并发、20/60 分钟、8 次启动、两轮返修、迟到启动、runner 强退与重启对账 | `test/limits.test.mjs`、`test/tasks.test.mjs` | 通过（模拟 CLI、独立 worker、真实 SQLite/MCP） |
 | MCP stdio、工具列表、终端 UI 资源 | `test/server.test.mjs`、`test/terminal.test.mjs` | 通过 |
 
 全量命令：
@@ -140,29 +142,29 @@ npm test
 npm run package
 ```
 
-产物：`dist/agy-orchestrator-0.10.0.tar.gz`。SHA-256 记录在 `dist/agy-orchestrator-0.10.0.tar.gz.sha256`。
+产物：`dist/agy-orchestrator-0.10.1.tar.gz`。SHA-256 记录在 `dist/agy-orchestrator-0.10.1.tar.gz.sha256`。
 
 当前构建校验（2026-11-30，本机 macOS arm64）：
 
 ```text
-SHA-256  81ffffeb48d771ceb7ccf46f51862d8f5dac3eb81bfdee49b1bdb86391ce80e1
-文件     dist/agy-orchestrator-0.10.0.tar.gz
-大小     3,116,961 bytes（以实际构建为准）
+SHA-256  abe6013c0b745b115a50582eed2c0516133df5eba2002860960a696d46eafa56
+文件     dist/agy-orchestrator-0.10.1.tar.gz
+大小     3,117,491 bytes
 ```
 
 校验命令：
 
 ```sh
-(cd dist && shasum -a 256 -c agy-orchestrator-0.10.0.tar.gz.sha256)
+(cd dist && shasum -a 256 -c agy-orchestrator-0.10.1.tar.gz.sha256)
 ```
 
 候选 Release（标记为 prerelease，仅用于目标 Mac 验收）：
 
 ```text
-https://github.com/easonwong2026-del/agy-orchestrator/releases/tag/v0.10.0-m1-candidate.2
+https://github.com/easonwong2026-del/agy-orchestrator/releases/tag/v0.10.1-m1-candidate.1
 ```
 
-本机已用该归档解压并执行 `install-local.mjs` 到临时目录，确认 `plugin.json` 为 `0.10.0`、`mcp_config.json` 被改写为绝对 Node 路径且包含数据目录与托管安装标记。此验证不等于 Antigravity 已加载该候选包。
+本机已用最终归档解压并执行 `install-local.mjs` 到临时目录，确认 `plugin.json` 为 `0.10.1`、`mcp_config.json` 被改写为绝对 Node 路径且包含数据目录与托管安装标记。此验证不等于 Antigravity 已加载该候选包。
 
 安装、升级与回滚步骤见 [INSTALL.md](../INSTALL.md) 的“候选包安装、升级与回滚”。安装后必须重新调用 `capabilities` 和 `get_settings`，确认实际加载版本、数据目录、Codex 路径和目标工作树。
 

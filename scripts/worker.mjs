@@ -103,8 +103,9 @@ async function run({ id, goal, codexPath, controlVersion = null }) {
             save('blocked', { stage: 'bind_codex', detail: '续聊绑定在启动前发生变化。' });
           } else if (binding) {
             const otherRuns = db.prepare(`SELECT COUNT(*) AS count FROM tasks
-              WHERE id <> ? AND state IN ('preparing', 'running')`).get(id).count;
-            if (otherRuns >= 2) {
+              WHERE id <> ? AND state IN ('preparing', 'running', 'stopping', 'unknown')`).get(id).count;
+            const applying = db.prepare("SELECT COUNT(*) AS count FROM integrations WHERE state = 'applying'").get().count;
+            if (otherRuns + applying >= 2) {
               save('blocked', { stage: 'concurrency', detail: '已达到两个并发运行的上限。' });
             } else if (task.mode !== 'verify') {
               const reserved = db.prepare('SELECT 1 FROM workflow_launches WHERE task_id = ?').get(id);

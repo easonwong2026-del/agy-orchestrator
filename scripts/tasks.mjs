@@ -8,10 +8,10 @@ import { cancelTaskDispatches, findDispatchByRequest, insertDispatch } from './d
 import { capabilities } from './doctor.mjs';
 import { activePlanSettings, backendInput, requireCodex, resolvePlan, reviewAuthorization, setSessionPin, taskPlan } from './execution-plan.mjs';
 import { integrationResult, integrationTools } from './integration.mjs';
-import { isProcess, parseProcessRecord, processGroupState, processRecord } from './process-ownership.mjs';
+import { isProcess, parseProcessRecord, pidAlive, processGroupState, processRecord } from './process-ownership.mjs';
 import { groupState, taskEvents } from './progress.mjs';
 import { gitOutput, openState, projectRoot, settings } from './state.mjs';
-import { takeoverControlForTask, takeoverTools, takeoverView } from './takeover.mjs';
+import { taskProcessLive, takeoverControlForTask, takeoverTools, takeoverView } from './takeover.mjs';
 import { sessionView } from './terminal.mjs';
 import { latestSemanticReview, noteReviewPage, recordSemanticReview, registeredTest, semanticReviewView } from './validation.mjs';
 
@@ -32,6 +32,13 @@ export function closeWorkers() {
     }
   }
   for (const worker of workers) if (worker.connected) worker.disconnect();
+}
+
+function assertRawProcessGone(pid, label) {
+  if (!Number.isSafeInteger(pid) || pid < 2) {
+    throw new Error(`${label} PID 记录无法核对，需要本机确认。`);
+  }
+  if (pidAlive(pid)) throw new Error(`${label} PID 仍存在但归属无法核对，需要本机确认。`);
 }
 
 export function reconcileOnStart() {
@@ -189,10 +196,8 @@ function start({ project: path, requestId, goal, title, cli, workspace = 'source
           || reviewBinding(project, prior.run_directory, codex.path) !== prior.binding) {
         throw new Error('Codex 设置、配置或绑定的工作树发生变化，续聊受阻。');
       }
-      const { count } = database.prepare("SELECT COUNT(*) AS count FROM tasks WHERE workflow_id = ? AND mode <> 'verify'").get(workflowId);
-      if (deadline <= Date.now() || count >= 8) throw new Error('原目标的时间或 CLI 运行次数预算已用尽。');
+      if (deadline <= Date.now()) throw new Error('原目标的时间预算已用尽。');
     }
-    const running = database.prepare(`SELECT project FROM tasks WHERE state IN (${active})`).all();
     const stages = database.prepare(`SELECT
       (SELECT COUNT(*) FROM tasks WHERE state IN (${active}))
       + (SELECT COUNT(*) FROM integrations WHERE state = 'applying') AS count`).get().count;
@@ -253,6 +258,10 @@ function launchWorker(id, codexPath, goal, controlVersion = null) {
     process.send({ id, goal, codexPath, controlVersion }, error => { if (error) markUnknown(); });
   } catch {
     markUnknown();
+    // fork() did not return a child handle, so there is no live owner to wait
+    // for. Reconcile the failed start immediately instead of leaking the
+    // worktree reservation forever.
+    reconcileRunnerExit(id);
   }
 }
 
@@ -272,7 +281,7 @@ function reconcileRunnerExit(id) {
     const cli = parseProcessRecord(row.cli_process);
     const cliLive = Boolean(cli && isProcess(cli));
     const reserved = ['reserved', 'spawned'].includes(row.launch_state);
-    const rawLive = row.cli_pid && (() => { try { process.kill(row.cli_pid, 0); return true; } catch { return false; } })();
+    const rawLive = pidAlive(row.cli_pid);
     if (cliLive || (row.cli_pid && !cli && rawLive) || (reserved && !row.cli_pid)) {
       database.prepare("UPDATE tasks SET state = 'unknown', evidence = ? WHERE id = ? AND state IN ('preparing','running','stopping','unknown')")
         .run(JSON.stringify({ ...(row.evidence ? JSON.parse(row.evidence) : {}), runnerExit: true,
@@ -321,9 +330,13 @@ async function cancel(args) {
         exited = false;
       }
     }
-    if (!exited) {
+    const takeoverTask = task(current.project, current.taskId);
+    const taskLive = taskProcessLive(takeoverTask);
+    const transitionUnconfirmed = !takeover.terminal_id && ['stopping', 'resuming'].includes(takeover.state);
+    if (!exited || taskLive || transitionUnconfirmed) {
       database.prepare(`UPDATE takeovers SET state = 'blocked', audit = ?, updated_at = ? WHERE id = ?`)
-        .run(JSON.stringify({ stage: 'cancel', detail: '人工会话未确认退出。' }), Date.now(), takeover.id);
+        .run(JSON.stringify({ stage: 'cancel', detail: taskLive ? '原任务进程未确认退出。'
+          : transitionUnconfirmed ? '接管转移尚未完成。' : '人工会话未确认退出。' }), Date.now(), takeover.id);
       const control = inspectControl(database, current.project);
       if (control && control.ref === current.taskId) {
         retainControl(database, { project: current.project, ref: current.taskId, version: control.version });
@@ -353,15 +366,9 @@ function recover({ project: path, taskId }) {
   const runner = parseProcessRecord(row.runner_process);
   const cli = parseProcessRecord(row.cli_process);
   if (runner && isProcess(runner)) throw new Error('原执行器仍存在，请稍后重新检查。');
-  if (!runner && row.runner_pid) {
-    try { process.kill(row.runner_pid, 0); throw new Error('原执行器 PID 仍存在但归属无法核对，需要本机确认。'); }
-    catch (error) { if (!/仍存在/.test(error.message) && error.code !== 'ESRCH') throw error; }
-  }
+  if (!runner && row.runner_pid) assertRawProcessGone(row.runner_pid, '原执行器');
   if (cli && isProcess(cli)) throw new Error('原 CLI 进程仍存在，保留占用。');
-  if (!cli && row.cli_pid) {
-    try { process.kill(row.cli_pid, 0); throw new Error('原 CLI PID 仍存在但归属无法核对，需要本机确认。'); }
-    catch (error) { if (!/仍存在/.test(error.message) && error.code !== 'ESRCH') throw error; }
-  }
+  if (!cli && row.cli_pid) assertRawProcessGone(row.cli_pid, '原 CLI');
   if (row.launch_state === 'reserved' && !cli) throw new Error('启动已预留但没有进程归属证据，保留占用等待核查。');
   const cleanup = cli ? processGroupState(cli) : 'no_child';
   if (!['group_absent', 'zombies_only', 'no_child'].includes(cleanup)) throw new Error('原进程组仍有活动成员，保留占用。');

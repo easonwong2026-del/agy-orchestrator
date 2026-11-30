@@ -92,7 +92,10 @@ function launch(project, cli, size, { initialPrompt = null, cwd = project, argv 
   } catch (error) {
     if (process.env.AGY_DEBUG) console.error(`terminal-record-failed ${error.stack}`);
     try { pty.kill(); } catch { /* The PTY may not have started. */ }
-    try { releaseControl(state(), { project, ref: held.ref, version: held.version }); } catch { /* Best effort. */ }
+    // Do not free the worktree until the PTY exit is confirmed. A failed record
+    // leaves the reservation unknown, so another operation cannot start beside
+    // a process whose ownership was not persisted.
+    try { retainControl(state(), { project, ref: held.ref, version: held.version }); } catch { /* Best effort. */ }
     throw error;
   }
   pty.onData(data => {
@@ -297,14 +300,45 @@ export function openManualSession({ project, cli = 'codex', argv, cwd, control, 
   return launch(project, cli, { cols, rows }, { cwd, argv, control, takeoverId });
 }
 
-export function closeTerminals() {
-  for (const session of sessions.values()) {
-    if (session.exitCode === null) {
-      try { session.pty.kill(); } catch { /* Already gone. */ }
+function waitForExit(session, milliseconds) {
+  if (session.exitCode !== null) return Promise.resolve(session);
+  return Promise.race([
+    session.exited,
+    new Promise(resolve => {
+      const timer = setTimeout(() => resolve(null), milliseconds);
+      timer.unref();
+    }),
+  ]);
+}
+
+export async function closeTerminals() {
+  const closing = [...sessions.values()];
+  // Reserve the worktree before signalling. If the host kills this process
+  // during shutdown, the claim remains unknown instead of becoming reusable
+  // beside a live CLI.
+  for (const session of closing) {
+    if (session.exitCode === null && session.control) {
+      try {
+        retainControl(state(), { project: session.project, ref: session.control.ref, version: session.control.version });
+      } catch { /* Best effort. */ }
     }
+  }
+  for (const session of closing) {
+    if (session.exitCode === null) {
+      try { session.pty.kill('SIGTERM'); } catch { /* Already gone. */ }
+    }
+  }
+  await Promise.all(closing.map(session => waitForExit(session, 3000)));
+  for (const session of closing) {
+    if (session.exitCode === null) {
+      try { session.pty.kill('SIGKILL'); } catch { /* Already gone. */ }
+    }
+  }
+  await Promise.all(closing.map(session => waitForExit(session, 2000)));
+  for (const session of closing) {
     if (session.control) {
       try {
-        if (session.takeoverId) {
+        if (session.takeoverId || session.exitCode === null) {
           retainControl(state(), { project: session.project, ref: session.control.ref, version: session.control.version });
         } else {
           releaseControl(state(), { project: session.project, ref: session.control.ref, version: session.control.version });
@@ -312,10 +346,11 @@ export function closeTerminals() {
       } catch { /* Best effort. */ }
     }
     try {
-      state().prepare("UPDATE terminals SET state = CASE WHEN state = 'running' THEN 'unknown' ELSE state END, ended_at = ? WHERE id = ?")
-        .run(Date.now(), session.id);
+      state().prepare("UPDATE terminals SET state = ?, ended_at = ? WHERE id = ? AND state = 'running'")
+        .run(session.exitCode === null ? 'unknown' : 'exited', Date.now(), session.id);
     } catch { /* The database may already be closed at shutdown. */ }
   }
+  sessions.clear();
   try { db?.close(); } catch { /* The database may already be closed at shutdown. */ }
   db = undefined;
 }

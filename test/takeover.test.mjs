@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -254,6 +255,24 @@ test('native takeover stays gated, stops the run, resumes the exact session, blo
     const interrupted = await connection.call('get_task', { taskId: live.taskId });
     assert.equal(interrupted.state, 'interrupted');
     assert.equal(interrupted.control, null);
+
+    const database = new DatabaseSync(join(data, 'orchestrator-v1.sqlite'));
+    try {
+      database.exec('PRAGMA busy_timeout = 2000');
+      database.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline,
+        state, workspace, run_directory, session_target, mode, runner_pid, execution_plan)
+        VALUES ('raw-takeover-01', ?, 'raw-takeover-request-01', 'digest', 'test', 1, 'codex-cli 9.9.9', ?,
+          'awaiting_review', 'source', ?, 'b047ca1a-03b2-4fce-8af0-fbf7d0c7eaea', 'review', ?, ?)`)
+        .run(project, Date.now() + 60 * 60 * 1000, project, process.pid,
+          JSON.stringify({ backend: 'codex', source: 'project' }));
+    } finally {
+      database.close();
+    }
+    const rawTakeover = await connection.call('takeover_task', {
+      taskId: 'raw-takeover-01', reason: 'must not take over an unverified process',
+    });
+    assert.equal(rawTakeover.isError, true);
+    assert.match(rawTakeover.content[0].text, /活动进程但没有控制记录/);
   } finally {
     await Promise.all(servers.map(async child => {
       if (child.exitCode !== null || child.signalCode !== null) return;

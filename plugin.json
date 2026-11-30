@@ -2,6 +2,6 @@
   "name": "agy-orchestrator",
   "displayName": "AGY Orchestrator",
   "description": "在同一个 Antigravity 面板向本机 CLI 派活、查看输出和继续操作。",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "suggestedPrompts": ["让 Codex 检查当前项目的改动", "在隔离候选里修复并验证这个目标"]
 }

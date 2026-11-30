@@ -9,7 +9,7 @@ import { findDispatchByRequest, insertDispatch } from './dispatch.mjs';
 import { taskDiff } from './diff.mjs';
 import { capabilities } from './doctor.mjs';
 import { reviewAuthorization, taskPlan } from './execution-plan.mjs';
-import { isProcess, parseProcessRecord, processRecord } from './process-ownership.mjs';
+import { isProcess, parseProcessRecord, pidAlive, processRecord } from './process-ownership.mjs';
 import { recordEvent } from './progress.mjs';
 import { gitOutput, projectRoot, settings } from './state.mjs';
 import { hash, registeredTest, requireSemanticReview, reviewComplete, testEnvironment } from './validation.mjs';
@@ -50,6 +50,13 @@ function atomic(db, action) {
     db.exec('ROLLBACK');
     throw error;
   }
+}
+
+function assertUnrecordedProcessGone(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 2) {
+    throw new Error('原回写进程 PID 记录无法核对，需要本机确认。');
+  }
+  if (pidAlive(pid)) throw new Error('原回写进程 PID 仍存在但归属无法核对，需要本机确认。');
 }
 
 function candidatePlan(row, inputs) {
@@ -355,6 +362,10 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         .get(taskId, project, version);
       if (existing) return { prior: integrationResult(existing) };
       if (!idle(db, project)) throw new Error('工作树仍有活动任务或回写待恢复。');
+      const stages = db.prepare(`SELECT
+        (SELECT COUNT(*) FROM tasks WHERE state IN ('preparing','running','stopping','unknown'))
+        + (SELECT COUNT(*) FROM integrations WHERE state = 'applying') AS count`).get().count;
+      if (stages >= 2) throw new Error('已达到两个并发任务的上限。');
       const row = getFix(db, project, taskId);
       const verification = row.verification && JSON.parse(row.verification);
       if (verification?.status !== 'passed' || verification.version !== version) throw new Error('候选缺少该版本的通过记录。');
@@ -475,10 +486,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         if (journal.processActive !== false && recorded && isProcess(recorded)) {
           throw new Error('原回写进程仍存在，无法领取恢复。');
         }
-        if (journal.processActive !== false && !recorded) {
-          try { process.kill(row.pid, 0); throw new Error('原回写进程归属未记录且仍存在，需要本机确认。'); }
-          catch (error) { if (error.code !== 'ESRCH' && !/仍存在/.test(error.message)) throw error; }
-        }
+        if (journal.processActive !== false && !recorded) assertUnrecordedProcessGone(row.pid);
         row.state = 'needs_recovery';
       }
       if (!sameOrigin(project, journal)) {

@@ -4,6 +4,8 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +29,21 @@ process.stdin.on('data', input => {
   const script = name => fileURLToPath(new URL(`../scripts/${name}.mjs`, import.meta.url));
   execFileSync(process.execPath, [script('configure'), 'enable', project], { env, stdio: 'pipe' });
   const server = spawn(process.execPath, [script('server')], { env, stdio: ['pipe', 'pipe', 'inherit'] });
-  t.after(() => { server.stdin.end(); rmSync(project, { recursive: true, force: true }); });
+  t.after(async () => {
+    if (server.exitCode === null && server.signalCode === null) {
+      const exit = once(server, 'exit');
+      server.stdin.end();
+      await exit;
+    }
+    const db = new DatabaseSync(join(project, 'data', 'orchestrator-v1.sqlite'));
+    try {
+      assert.equal(db.prepare('SELECT COUNT(*) AS count FROM control').get().count, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS count FROM terminals WHERE state = 'running'").get().count, 0);
+    } finally {
+      db.close();
+    }
+    rmSync(project, { recursive: true, force: true });
+  });
   const requests = new Map();
   let sequence = 0;
   createInterface({ input: server.stdout }).on('line', line => {

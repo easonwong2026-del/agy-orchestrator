@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { acquireControl, inspectControl } from '../scripts/control.mjs';
+import { acquireControl, inspectControl, releaseControl } from '../scripts/control.mjs';
 import { openState } from '../scripts/state.mjs';
 
 const script = name => fileURLToPath(new URL(`../scripts/${name}.mjs`, import.meta.url));
@@ -214,7 +214,7 @@ test('C budgets enforce two concurrent runs, run deadlines, workflow and launch 
     db.prepare('UPDATE tasks SET workflow_deadline = ? WHERE id = ?').run(Date.now() - 1, review.taskId);
     const late = await connection.call('resume_task', { taskId: review.taskId, requestId: 'limit-reply-01', goal: 'too late' });
     assert.equal(late.isError, true);
-    assert.match(late.content[0].text, /时间或 CLI 运行次数预算已用尽/);
+    assert.match(late.content[0].text, /时间预算已用尽/);
     db.prepare('UPDATE tasks SET workflow_deadline = ? WHERE id = ?').run(row.workflow_deadline, review.taskId);
 
     const capped = await connection.call('start_task', { requestId: 'limit-capped-01', workspace: 'candidate', goal: 'review for cap' });
@@ -244,6 +244,69 @@ test('C budgets enforce two concurrent runs, run deadlines, workflow and launch 
     assert.equal(db.prepare('SELECT state FROM tasks WHERE id = ?').get(id).state, 'cancelled');
     assert.equal(inspectControl(db, project), null);
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM dispatches WHERE task_id = ?').get(id).count, 0);
+
+    const rawRunner = 'raw-runner-live-01';
+    const rawRunnerControl = acquireControl(db, { project, kind: 'runner', ref: rawRunner, owner: 'test' });
+    db.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
+      workspace, workflow_id, workflow_deadline, mode, runner_pid, control_version, execution_plan)
+      VALUES (?, ?, ?, 'digest', 'test', 1, 'codex-cli 9.9.9', ?, 'unknown', 'source', ?, ?, 'review', ?, ?, ?)`)
+      .run(rawRunner, project, 'raw-runner-request-01', Date.now() + 20 * 60 * 1000,
+        rawRunner, Date.now() + 60 * 60 * 1000, process.pid, rawRunnerControl.record.version,
+        JSON.stringify({ backend: 'codex', source: 'project' }));
+    const rawRecovery = await connection.call('recover_task', { taskId: rawRunner });
+    assert.equal(rawRecovery.isError, true);
+    assert.match(rawRecovery.content[0].text, /仍存在但归属无法核对/);
+    assert.equal(db.prepare('SELECT state FROM tasks WHERE id = ?').get(rawRunner).state, 'unknown');
+    assert.equal(inspectControl(db, project).state, 'held');
+    releaseControl(db, { project, ref: rawRunner, version: rawRunnerControl.record.version });
+
+    const rawApply = 'raw-apply-live-01';
+    const rawApplyControl = acquireControl(db, { project, kind: 'apply', ref: rawApply, owner: 'test' });
+    db.prepare(`INSERT INTO integrations (id, task_id, project, version, pid, state, journal)
+      VALUES (?, 'missing-task', ?, ?, ?, 'applying', ?)`)
+      .run(rawApply, project, 'v'.repeat(64), process.pid,
+        JSON.stringify({ processActive: true, controlVersion: rawApplyControl.record.version }));
+    const rawApplyRecovery = await connection.call('recover_apply', { integrationId: rawApply });
+    assert.equal(rawApplyRecovery.isError, true);
+    assert.match(rawApplyRecovery.content[0].text, /仍存在但归属无法核对/);
+    assert.equal(inspectControl(db, project).ref, rawApply);
+    releaseControl(db, { project, ref: rawApply, version: rawApplyControl.record.version });
+    db.prepare('DELETE FROM integrations WHERE id = ?').run(rawApply);
+
+    const concurrencyProject = makeProject('project-g');
+    const otherProject = makeProject('project-h');
+    const applyingProject = makeProject('project-i');
+    const concurrentWorker = 'concurrency-worker-01';
+    const concurrentControl = acquireControl(db, {
+      project: concurrencyProject, kind: 'runner', ref: concurrentWorker, owner: 'test',
+    });
+    db.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
+      workspace, workflow_id, workflow_deadline, mode, control_version, execution_plan)
+      VALUES (?, ?, ?, 'digest', 'test', 1, 'codex-cli 9.9.9', ?, 'preparing', 'source', ?, ?, 'review', ?, ?)`)
+      .run(concurrentWorker, concurrencyProject, 'concurrency-worker-request-01', Date.now() + 20 * 60 * 1000,
+        concurrentWorker, Date.now() + 60 * 60 * 1000, concurrentControl.record.version,
+        JSON.stringify({ backend: 'codex', source: 'project' }));
+    db.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
+      workspace, workflow_id, workflow_deadline, mode, execution_plan)
+      VALUES ('other-active-01', ?, 'other-active-request-01', 'digest', 'test', 1, 'codex-cli 9.9.9', ?,
+        'running', 'source', 'other-active-01', ?, 'review', ?)`)
+      .run(otherProject, Date.now() + 20 * 60 * 1000, Date.now() + 60 * 60 * 1000,
+        JSON.stringify({ backend: 'codex', source: 'project' }));
+    db.prepare(`INSERT INTO integrations (id, task_id, project, version, pid, state, journal)
+      VALUES ('other-applying-01', 'other-active-01', ?, ?, ?, 'applying', ?)`)
+      .run(applyingProject, 'a'.repeat(64), process.pid,
+        JSON.stringify({ processActive: false, files: [], directories: [], cursor: 0 }));
+    const concurrencyMarker = join(directory, 'concurrency-marker');
+    const limitedWorker = fork(script('worker'), { stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      env: { ...env, AGY_TEST_MARKER: concurrencyMarker } });
+    limitedWorker.send({ id: concurrentWorker, goal: 'must not launch beside an apply', codexPath: codex,
+      controlVersion: concurrentControl.record.version });
+    await once(limitedWorker, 'exit');
+    assert.equal(existsSync(concurrencyMarker), false);
+    const limited = db.prepare('SELECT state, evidence FROM tasks WHERE id = ?').get(concurrentWorker);
+    assert.equal(limited.state, 'blocked');
+    assert.equal(JSON.parse(limited.evidence).stage, 'concurrency');
+    assert.equal(inspectControl(db, concurrencyProject), null);
   } finally {
     await closeServers(servers);
     assert(readFileSync(join(project, 'fixture.txt'), 'utf8'));

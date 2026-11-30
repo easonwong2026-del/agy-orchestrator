@@ -39,6 +39,16 @@ export function parseProcessRecord(value) {
   }
 }
 
+export function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 2) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
 // A record is live only when the current process still has the same start time,
 // process group and (optionally) the expected command. This rejects PID reuse.
 export function isProcess(record, { commandIncludes = null } = {}) {
