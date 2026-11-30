@@ -145,9 +145,9 @@ npm run package
 当前构建校验（2026-11-30，本机 macOS arm64）：
 
 ```text
-SHA-256  858f31fc325d75425fc5e7f577b47b22fda089d4df3f4863cf05639b4f18aaa3
+SHA-256  81ffffeb48d771ceb7ccf46f51862d8f5dac3eb81bfdee49b1bdb86391ce80e1
 文件     dist/agy-orchestrator-0.10.0.tar.gz
-大小     3,116,938 bytes（以实际构建为准）
+大小     3,116,961 bytes（以实际构建为准）
 ```
 
 校验命令：
@@ -159,7 +159,7 @@ SHA-256  858f31fc325d75425fc5e7f577b47b22fda089d4df3f4863cf05639b4f18aaa3
 候选 Release（标记为 prerelease，仅用于目标 Mac 验收）：
 
 ```text
-https://github.com/easonwong2026-del/agy-orchestrator/releases/tag/v0.10.0-m1-candidate.1
+https://github.com/easonwong2026-del/agy-orchestrator/releases/tag/v0.10.0-m1-candidate.2
 ```
 
 本机已用该归档解压并执行 `install-local.mjs` 到临时目录，确认 `plugin.json` 为 `0.10.0`、`mcp_config.json` 被改写为绝对 Node 路径且包含数据目录与托管安装标记。此验证不等于 Antigravity 已加载该候选包。

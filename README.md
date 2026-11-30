@@ -64,7 +64,7 @@ PLUGIN_DATA=/absolute/plugin-data node scripts/configure.mjs confirm-review /abs
 
 回写前还必须记录一次语义复核：`record_semantic_review` 绑定 `diffVersion`、`verificationVersion`、结论和问题说明，程序会校验分页已读全、差异可完整复核、核验版本一致。记录是主模型声明的判断，不代表程序认证了模型身份；候选或核验证据变化会让该记录失效。`file_checks` 路径可以回写，但复核结果会标 `testsRun: false`，不得当作测试已运行。本机一次性授权仍由 `configure authorize-apply` 签发，MCP 不能自行产生该授权。旧候选缺少差异版本或分页覆盖时，需要重新读取、核验并复核；既有回写记录和 `recover_apply` 不受影响。
 
-`disable` 停止接收该工作树的新任务。归属未知或回写待恢复时会阻止新的相关任务。当前回写支持已存在目录内的常规文件。严格模式有漂移时受阻并要求重建候选，项目测试的执行及证据还需接入。
+`disable` 停止接收该工作树的新任务。归属未知或回写待恢复时会阻止新的相关任务。当前回写支持已存在目录内的常规文件。严格模式有漂移时受阻并要求重建候选；项目测试通过 `set-test` 登记、`verify_candidate` 托管执行并单独记录命令退出、截断与文件检查证据。
 
 ## 里程碑
 
