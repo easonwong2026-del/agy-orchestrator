@@ -32,6 +32,7 @@ export function capabilities() {
   const version = check(path, ['--version']);
   const fresh = check(path, ['exec', '--help']);
   const resume = check(path, ['exec', 'resume', '--help']);
+  const interactiveResume = check(path, ['resume', '--help']);
   const hcPath = executable('hc');
   return {
     platform: { os: platform(), release: release(), architecture: arch() },
@@ -43,6 +44,8 @@ export function capabilities() {
       operatorReviewOptIn: Boolean(version && process.env.AGY_CODEX_REVIEW_VERIFIED === version),
       execParameters: Boolean(fresh && ['--cd', '--sandbox', '--config', '--disable', '--json'].every(flag => fresh.includes(flag))),
       resumeParameters: Boolean(resume?.includes('SESSION_ID') && resume.includes('--json')),
+      takeoverParameters: Boolean(interactiveResume?.includes('SESSION_ID') || interactiveResume?.includes('[SESSION_ID]')),
+      takeoverCommand: 'codex resume <SESSION_ID>',
     },
     claude: { path: executable('claude'), support: 'pending_m2' },
     codebuddy: { path: executable('codebuddy'), support: 'pending_m2' },

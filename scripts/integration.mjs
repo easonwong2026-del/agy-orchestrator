@@ -3,10 +3,13 @@ import { closeSync, fchmodSync, fsyncSync, linkSync, openSync, readFileSync, rea
 import { dirname, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { captureBaseline, snapshot } from './baseline.mjs';
+import { assertControl, claimControl, releaseControl, retainControl } from './control.mjs';
 import { reviewBinding } from './codex-review.mjs';
+import { findDispatchByRequest, insertDispatch } from './dispatch.mjs';
 import { taskDiff } from './diff.mjs';
 import { capabilities } from './doctor.mjs';
 import { reviewAuthorization, taskPlan } from './execution-plan.mjs';
+import { isProcess, parseProcessRecord, pidAlive, processRecord } from './process-ownership.mjs';
 import { recordEvent } from './progress.mjs';
 import { gitOutput, projectRoot, settings } from './state.mjs';
 import { hash, registeredTest, requireSemanticReview, reviewComplete, testEnvironment } from './validation.mjs';
@@ -47,6 +50,13 @@ function atomic(db, action) {
     db.exec('ROLLBACK');
     throw error;
   }
+}
+
+function assertUnrecordedProcessGone(pid) {
+  if (!Number.isSafeInteger(pid) || pid < 2) {
+    throw new Error('原回写进程 PID 记录无法核对，需要本机确认。');
+  }
+  if (pidAlive(pid)) throw new Error('原回写进程 PID 仍存在但归属无法核对，需要本机确认。');
 }
 
 function candidatePlan(row, inputs) {
@@ -129,7 +139,8 @@ export function authorizeApply(db, project, taskId, version) {
 
 function idle(db, project) {
   return !db.prepare(`SELECT 1 FROM tasks WHERE project = ? AND state IN ('preparing','running','stopping','unknown')
-    UNION ALL SELECT 1 FROM integrations WHERE project = ? AND state IN ('applying','needs_recovery') LIMIT 1`).get(project, project);
+    UNION ALL SELECT 1 FROM integrations WHERE project = ? AND state IN ('applying','needs_recovery')
+    UNION ALL SELECT 1 FROM control WHERE project = ? LIMIT 1`).get(project, project, project);
 }
 
 function checkedDiff(db, row, version) {
@@ -263,7 +274,11 @@ function reserveVerification(db, { project, taskId, checks, inputs, diffVersion,
     if (previous.mode !== 'verify' || previous.digest !== digest) throw new Error('requestId 已用于不同的任务或验证。');
     return { id: previous.id };
   }
-  const active = db.prepare("SELECT COUNT(*) AS count FROM tasks WHERE state IN ('preparing','running','stopping','unknown')").get();
+  const existingDispatch = findDispatchByRequest(db, project, requestId);
+  if (existingDispatch) throw new Error('此 requestId 已用于其他通道的派工。');
+  const active = db.prepare(`SELECT
+    (SELECT COUNT(*) FROM tasks WHERE state IN ('preparing','running','stopping','unknown'))
+    + (SELECT COUNT(*) FROM integrations WHERE state = 'applying') AS count`).get();
   if (active.count >= 2 || !idle(db, project)) throw new Error('工作树仍有活动任务、回写待恢复，或已达到并发上限。');
   const row = getFix(db, project, taskId);
   const command = registeredTest(db, project);
@@ -282,19 +297,25 @@ function reserveVerification(db, { project, taskId, checks, inputs, diffVersion,
   const allInputs = [...new Set([...inputs, ...command.inputs])].sort();
   const plan = candidatePlan(row, allInputs);
   const id = randomUUID();
+  const held = claimControl(db, { project, kind: 'verify', ref: id, owner }, true);
+  if (!held.claimed) throw new Error(`工作树已有活动占用：${held.current.kind}。`);
   const spec = {
     command, diffVersion, inputs: allInputs, candidateVersion: plan.version,
     environment: testEnvironment(row, codex.path, command),
     fileChecks: checks ? { status: 'passed', files: verifyFileExpectations(plan, checks) } : null,
+    controlVersion: held.record.version,
   };
+  const planSnapshot = { ...taskPlan(row), mode: 'verify' };
   db.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state, workspace,
     parent_id, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan, verification_spec)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', 'candidate', ?, ?, ?, ?, ?, ?, 'verify', '托管验证', ?, ?)`)
     .run(id, project, requestId, digest, owner, row.revision, codex.version, Math.min(row.workflow_deadline, Date.now() + 20 * 60 * 1000),
       taskId, row.binding, row.run_directory, row.baseline_head, row.workflow_id, row.workflow_deadline,
-      JSON.stringify({ ...taskPlan(row), mode: 'verify' }), JSON.stringify(spec));
+      JSON.stringify(planSnapshot), JSON.stringify(spec));
+  insertDispatch(db, { project, backend: planSnapshot.backend, requestId, digest, channel: 'runner', taskId: id, owner,
+    plan: planSnapshot, uiState: 'queued' });
   db.prepare('UPDATE tasks SET requires_managed = 1, verification = NULL, apply_approval = NULL WHERE id = ?').run(taskId);
-  return { id, codexPath: codex.path };
+  return { id, codexPath: codex.path, controlVersion: held.record.version };
 }
 
 export function integrationTools(state, { owner, launchWorker, view }) {
@@ -317,7 +338,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
     const result = atomic(db, () => {
       if (runTests) return reserveVerification(db, { project, taskId, checks, inputs, diffVersion, requestId, owner });
       if (requestId !== undefined || diffVersion !== undefined) throw new Error('托管验证参数须与 runTests 一起使用。');
-      if (!idle(db, project)) throw new Error('工作树仍有活动任务或回写待恢复。');
+      if (!idle(db, project)) throw new Error('工作树仍有活动任务、占用或回写待恢复。');
       const row = getFix(db, project, taskId);
       const plan = candidatePlan(row, inputs);
       const verification = { status: 'passed', kind: 'file_checks', version: plan.version,
@@ -329,7 +350,7 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       return verification;
     });
     if (!runTests) return result;
-    if (result.codexPath) launchWorker(result.id, result.codexPath);
+    if (result.codexPath) launchWorker(result.id, result.codexPath, undefined, result.controlVersion);
     return view(db.prepare('SELECT * FROM tasks WHERE id = ?').get(result.id));
   }
 
@@ -341,6 +362,10 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         .get(taskId, project, version);
       if (existing) return { prior: integrationResult(existing) };
       if (!idle(db, project)) throw new Error('工作树仍有活动任务或回写待恢复。');
+      const stages = db.prepare(`SELECT
+        (SELECT COUNT(*) FROM tasks WHERE state IN ('preparing','running','stopping','unknown'))
+        + (SELECT COUNT(*) FROM integrations WHERE state = 'applying') AS count`).get().count;
+      if (stages >= 2) throw new Error('已达到两个并发任务的上限。');
       const row = getFix(db, project, taskId);
       const verification = row.verification && JSON.parse(row.verification);
       if (verification?.status !== 'passed' || verification.version !== version) throw new Error('候选缺少该版本的通过记录。');
@@ -377,7 +402,11 @@ export function integrationTools(state, { owner, launchWorker, view }) {
         return { name, before: image(actual), after: image(after, mode), index: before.index };
       });
       const id = randomUUID();
+      const held = claimControl(db, { project, kind: 'apply', ref: id, owner: process.pid }, true);
+      if (!held.claimed) throw new Error(`工作树已有活动占用：${held.current.kind}。`);
       const journal = { head: plan.baseline.head, headName: plan.baseline.headName, files, directories, drift, cursor: 0, tested: managed,
+        process: processRecord(process.pid), processActive: true,
+        controlVersion: held.record.version,
         authorization: 'local_operator',
         ...(managed && { testRevision: registration.revision }) };
       const consumed = db.prepare('UPDATE semantic_reviews SET consumed = 1 WHERE id = ? AND consumed = 0').run(review.id);
@@ -423,15 +452,22 @@ export function integrationTools(state, { owner, launchWorker, view }) {
             throw new Error(`回写后发现外部改动：${file.name}`);
           }
         }
+        journal.processActive = false;
+        journal.finishedAt = new Date().toISOString();
         save.run('applied', JSON.stringify(journal), id);
         recordEvent(db, taskId, 'applied');
+        releaseControl(db, { project, ref: id, version: journal.controlVersion }, true);
       });
       return integrationResult({ id, state: 'applied', journal: JSON.stringify(journal) });
     } catch (error) {
       const hasDirectoryIntent = journal.directories.some(entry => ['creating', 'created'].includes(entry.state));
       const status = journal.cursor || hasDirectoryIntent ? 'needs_recovery' : 'stopped';
+      journal.processActive = false;
+      journal.finishedAt = new Date().toISOString();
       save.run(status, JSON.stringify(journal), id);
       recordEvent(db, taskId, status);
+      if (status === 'needs_recovery') retainControl(db, { project, ref: id, version: journal.controlVersion });
+      else releaseControl(db, { project, ref: id, version: journal.controlVersion });
       return { integrationId: id, status, detail: error.message };
     }
   }
@@ -443,11 +479,16 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       const row = db.prepare('SELECT * FROM integrations WHERE id = ? AND project = ?').get(integrationId, project);
       if (!row) throw new Error('找不到该工作树的回写记录。');
       if (!['applying', 'needs_recovery'].includes(row.state)) return { integrationId, status: row.state };
-      if (row.state === 'applying') {
-        try { process.kill(row.pid, 0); } catch (error) { if (error.code !== 'ESRCH') throw error; else row.state = 'needs_recovery'; }
-        if (row.state === 'applying') throw new Error('原回写进程仍存在，无法领取恢复。');
-      }
       const journal = JSON.parse(row.journal);
+      assertControl(db, { project, ref: integrationId, version: journal.controlVersion, allowUnknown: true });
+      if (row.state === 'applying') {
+        const recorded = parseProcessRecord(journal.process);
+        if (journal.processActive !== false && recorded && isProcess(recorded)) {
+          throw new Error('原回写进程仍存在，无法领取恢复。');
+        }
+        if (journal.processActive !== false && !recorded) assertUnrecordedProcessGone(row.pid);
+        row.state = 'needs_recovery';
+      }
       if (!sameOrigin(project, journal)) {
         throw new Error('源 HEAD 或分支已变化，保留回写记录供处理。');
       }
@@ -464,6 +505,9 @@ export function integrationTools(state, { owner, launchWorker, view }) {
       const status = remaining.length ? 'needs_recovery' : 'recovered';
       db.prepare('UPDATE integrations SET state = ?, journal = ? WHERE id = ?').run(status, JSON.stringify({ ...journal, remaining }), integrationId);
       recordEvent(db, row.task_id, status);
+      if (status === 'recovered' && journal.controlVersion) {
+        releaseControl(db, { project, ref: integrationId, version: journal.controlVersion }, true);
+      }
       return { integrationId, status, remaining };
     });
   }

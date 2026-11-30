@@ -3,7 +3,7 @@
 > 版本：**1.3（复用优先与实现对齐版）**  
 > 日期：**2026-11-29，北京时间**  
 > 产品：Antigravity 原生多 CLI 自动编排插件  
-> 代码核查基线：[`main / 3728e05546d45db07cc6172971c103fba3b6d191`](https://github.com/easonwong2026-del/agy-orchestrator/tree/3728e05546d45db07cc6172971c103fba3b6d191)；PR #2（`a846e9d59e7c82a667b96a3c8068745484c25f77`）与 V1.3 文档已合并，产品基线冻结  
+> 代码核查基线：[`main / 9c66f117da5df4f65564785b13b707f4aa227fc4`](https://github.com/easonwong2026-del/agy-orchestrator/tree/9c66f117da5df4f65564785b13b707f4aa227fc4)；PR #2（`a846e9d59e7c82a667b96a3c8068745484c25f77`）已合并，PR #9 候选分支为 `feat/m1-04b-dispatch`。候选实现与验收证据见 [M1-CANDIDATE.md](M1-CANDIDATE.md)，未真机验收前只能称为候选版本。
 > 文档状态：产品、架构与复用基线；**不代表 M1 或目标 Mac 验收已通过**。本版只更新文档，不改动实现。
 
 用户只与官方 Antigravity App 内的 Google 主模型讨论目标。主模型按用户保存的执行方案，调用本机 Codex、Claude Code 或 CodeBuddy Code，负责任务交接、结果读取、复核、范围内返修和授权回写。官方 CLI 的原生终端用于辅助操作和人工接管，日常任务不要求用户搬运提示词、按 Enter 提交每次委派或转述 CLI 结果。
@@ -644,6 +644,10 @@ PR #2 用 `git diff --no-index` 生成差异，是正确的复用方向：没有
 | [diff.mjs](../scripts/diff.mjs) | PR #2 已合并：版本绑定、有界差异与文件清单分页 |
 | [integration.mjs](../scripts/integration.mjs) | 扩展真实验证、新目录回写与恢复 |
 | [terminal.mjs](../scripts/terminal.mjs) | 复用原生 CLI 终端、接入统一任务归属 |
+| [control.mjs](../scripts/control.mjs) | 统一 runner／PTY／verify／apply／takeover 占用、版本与人工解除 |
+| [dispatch.mjs](../scripts/dispatch.mjs) | 跨通道派工意图、原子领取、回执与取消 |
+| [process-ownership.mjs](../scripts/process-ownership.mjs) | PID／PGID／启动时间／命令指纹归属 |
+| [takeover.mjs](../scripts/takeover.mjs) | B3 接管状态机、原生 resume、人工控制与归还审计 |
 | [doctor.mjs](../scripts/doctor.mjs) | 扩展 CLI 能力探针 |
 | [skills/bridge/SKILL.md](../skills/bridge/SKILL.md) | Google 主模型的编排工作流 |
 | [rules/orchestrator.md](../rules/orchestrator.md) | 主模型协作规则 |
@@ -688,9 +692,9 @@ Orca 最值得复用的是 CLI 适配与会话连接能力，不需要引入它�
 - 差异 `version` 是 B／W 的只读摘要；`verify_candidate` 的 `verification.version` 还包含验证输入与预期文件摘要，二者不能互换，也不能互相替代。
 - 自动编排层只有在 `complete: true`、`changesTruncated: false`、diff 读到 `truncated: false` 且 `version` 全程不变时，才可把该候选视为审查通过。
 
-合并后遗留：
+合并后遗留及候选进展：
 
-- 完整审查目前由 Skill 与 Rules 约束，`verify_candidate`／`apply_result` 尚未强制绑定完整差异审查记录；该程序级门禁纳入 M1-02 与 M1-04，门禁落地前不得启用无人值守自动回写。
+- 完整审查已由 `candidate_reviews`／`semantic_reviews` 程序级绑定：`verify_candidate` 要求完整分页，`authorize-apply` 与 `apply_result` 校验同一差异版本和语义复核；旧授权随候选或核验变化失效。PR #9 候选已覆盖，真机仍待验收。
 - 二进制差异可以为 `complete: true`，但这只表示字节差异可读，不代表内容经过语义审查；二进制仍需独立核验证据。
 - 未在目标 Mac 的 AGY 中实机复核前，不把 A12 差异分支记为通过。
 
@@ -748,3 +752,16 @@ Orca 最值得复用的是 CLI 适配与会话连接能力，不需要引入它�
 - 不因强调复用而删减 FR／A；需求缺失按新增编号处理，不改写既有编号。
 - 本节的路线随工作包交付更新；模块职责变化同步第 18.1 节，外部许可证变化同步第 18.2 节。
 - 复用说明与许可证记录进入 PR 正文，不只写在聊天或评审意见中。
+
+### 19.6 候选版本实现基线（0.10.1）
+
+| 工作包 | 候选实现 | 本机证据 | 真机状态 |
+| --- | --- | --- | --- |
+| M1-01 持久执行方案 | 方案快照、项目／全局覆盖、Pin 未就绪说明 | 测试通过 | 待目标 Mac |
+| M1-02 真实托管验证 | 文件检查、命令执行、退出与环境绑定 | 测试通过 | 待目标 Mac |
+| M1-03 新目录安全回写 | 目录归属、逆序恢复、外部编辑保护 | 测试通过 | 待目标 Mac |
+| M1-04 统一派工与生命周期 | schema v16、跨通道唯一派工、统一占用、进程指纹 | 测试通过 | 待目标 Mac |
+| B3 人工接管 | 能力门禁、停止确认、`codex resume`、人工控制、归还审计 | 模拟 PTY/MCP 通过 | 待真实 Codex |
+| C 预算与恢复 | 60/20 分钟、8 次启动、两轮返修、跨项目并发重检、取消与重启对账 | 测试通过 | 待真实宿主 |
+
+完整 A01–A48 矩阵、参考源码对照、安装包校验与待验收清单统一维护在 [M1-CANDIDATE.md](M1-CANDIDATE.md)。本节不把模拟测试记为 A 项通过。

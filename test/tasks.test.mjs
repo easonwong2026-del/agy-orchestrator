@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -333,6 +334,25 @@ process.stdin.on('end', () => {
     const three = await fix('three', 'fix one file');
     const lastPlan = await reopened.call('verify_candidate', { taskId: three.taskId, checks: { 'fixture.txt': hash('fixed\n') } });
     await authorize(reopened, three.taskId, lastPlan.version);
+    const globalDatabase = new DatabaseSync(join(directory, 'data', 'orchestrator-v1.sqlite'));
+    try {
+      globalDatabase.exec('PRAGMA busy_timeout = 2000');
+      globalDatabase.prepare('INSERT OR IGNORE INTO projects (project, enabled, revision) VALUES (?, 1, 1)').run(otherProject);
+      for (const suffix of ['global-a', 'global-b']) {
+        globalDatabase.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline,
+          state, workspace, workflow_id, workflow_deadline, mode, execution_plan)
+          VALUES (?, ?, ?, 'digest', 'test', 1, 'codex-cli test', ?, 'running', 'source', ?, ?, 'review', ?)`)
+          .run(suffix, otherProject, `${suffix}-request`, Date.now() + 20 * 60 * 1000,
+            suffix, Date.now() + 60 * 60 * 1000, JSON.stringify({ backend: 'codex', source: 'project' }));
+      }
+      const globallyLimited = await reopened.call('apply_result', { taskId: three.taskId, version: lastPlan.version });
+      assert.equal(globallyLimited.isError, true);
+      assert.match(globallyLimited.content[0].text, /两个并发任务/);
+      globalDatabase.prepare("DELETE FROM task_events WHERE task_id IN ('global-a', 'global-b')").run();
+      globalDatabase.prepare("DELETE FROM tasks WHERE id IN ('global-a', 'global-b')").run();
+    } finally {
+      globalDatabase.close();
+    }
     const [stopped, cancel] = await reopened.callPair(['apply_result', { taskId: three.taskId, version: lastPlan.version }],
       ['cancel_task', { taskId: three.taskId }]);
     assert.equal(cancel.stopRequested, true);

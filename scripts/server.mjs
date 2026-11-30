@@ -2,12 +2,13 @@ import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { capabilities } from './doctor.mjs';
 import { backendInput } from './execution-plan.mjs';
-import { closeWorkers, dashboard, taskTools } from './tasks.mjs';
+import { closeWorkers, dashboard, reconcileOnStart, taskTools } from './tasks.mjs';
 import { closeTerminals, openTerminal, terminalTools } from './terminal.mjs';
 
 const supportedVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const manifest = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url)));
 const terminal = { uri: `ui://agy-orchestrator/${manifest.version}/terminal.html`, name: 'CLI 终端', mimeType: 'text/html;profile=mcp-app' };
+let reconciled = false;
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const terminalHtml = () => read('../ui/terminal.html')
   .replace('/* xterm.css */', () => read('../node_modules/@xterm/xterm/css/xterm.css'))
@@ -17,7 +18,9 @@ const tools = {
   ...taskTools,
   ...terminalTools,
   open_terminal: {
-    description: 'Open the visible CLI terminal or dispatch an explicitly requested task to it. For dispatch include the active worktree path, goal, stable requestId, and CLI only if explicitly specified.',
+    description: 'Open or attach the visible native CLI terminal for explicit human use. Normal engineering work must use '
+      + 'start_task; do not route it here. For a one-off explicit terminal dispatch include the active worktree path, goal, '
+      + 'stable requestId, and CLI only if the user explicitly chose it.',
     inputSchema: { type: 'object', properties: {
       project: { type: 'string' }, cli: backendInput,
       goal: { type: 'string' }, requestId: { type: 'string' },
@@ -28,7 +31,7 @@ const tools = {
     run: openTerminal,
   },
   open_dashboard: {
-    description: 'Read the previous isolated task history. Use open_terminal for current dispatch and interaction.',
+    description: 'Read the previous isolated task history. Current work is on start_task and the managed task tools.',
     inputSchema: { type: 'object', properties: { project: { type: 'string' } }, additionalProperties: false },
     run: dashboard,
   },
@@ -41,6 +44,10 @@ const tools = {
 
 async function dispatch(method, params = {}) {
   if (method === 'initialize') {
+    if (!reconciled) {
+      reconciled = true;
+      reconcileOnStart();
+    }
     return {
       protocolVersion: supportedVersions.includes(params.protocolVersion) ? params.protocolVersion : supportedVersions[0],
       capabilities: { tools: {}, resources: {} },
@@ -72,6 +79,7 @@ async function dispatch(method, params = {}) {
       if (privateResult) return { content: [], _meta: { terminal: data } };
       return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: data };
     } catch (error) {
+      if (process.env.AGY_DEBUG) console.error(error.stack);
       return { content: [{ type: 'text', text: error.message }], isError: true };
     }
   }
@@ -83,7 +91,10 @@ function send(message) {
 }
 
 const connection = createInterface({ input: process.stdin, crlfDelay: Infinity });
-connection.on('close', () => { closeTerminals(); closeWorkers(); });
+connection.on('close', () => {
+  closeWorkers();
+  void closeTerminals().catch(error => console.error(`终端关闭对账失败：${error.message}`));
+});
 connection.on('line', async line => {
   let request;
   try {

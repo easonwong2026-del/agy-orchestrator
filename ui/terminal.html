@@ -249,7 +249,7 @@ async function attach(launch) {
 project.onchange = cli.onchange = () => void attach(false);
 start.onclick = () => void attach(true);
 
-request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'CLI 终端', version: '0.9.0' },
+request('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'CLI 终端', version: '0.10.1' },
   appCapabilities: { availableDisplayModes: ['inline'] } }).then(async () => {
   post({ method: 'ui/notifications/initialized', params: {} });
   const options = await call('terminal_options');

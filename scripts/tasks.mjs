@@ -3,11 +3,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { reviewBinding, sessionIdPattern } from './codex-review.mjs';
 import { taskDiff } from './diff.mjs';
+import { acquireControl, assertControl, inspectControl, reconcileControls, releaseControl, retainControl, transferControl } from './control.mjs';
+import { cancelTaskDispatches, findDispatchByRequest, insertDispatch } from './dispatch.mjs';
 import { capabilities } from './doctor.mjs';
 import { activePlanSettings, backendInput, requireCodex, resolvePlan, reviewAuthorization, setSessionPin, taskPlan } from './execution-plan.mjs';
 import { integrationResult, integrationTools } from './integration.mjs';
+import { isProcess, parseProcessRecord, pidAlive, processGroupState, processRecord } from './process-ownership.mjs';
 import { groupState, taskEvents } from './progress.mjs';
 import { gitOutput, openState, projectRoot, settings } from './state.mjs';
+import { taskProcessLive, takeoverControlForTask, takeoverTools, takeoverView } from './takeover.mjs';
+import { sessionView } from './terminal.mjs';
 import { latestSemanticReview, noteReviewPage, recordSemanticReview, registeredTest, semanticReviewView } from './validation.mjs';
 
 const active = "'preparing', 'running', 'stopping', 'unknown'";
@@ -27,6 +32,22 @@ export function closeWorkers() {
     }
   }
   for (const worker of workers) if (worker.connected) worker.disconnect();
+}
+
+function assertRawProcessGone(pid, label) {
+  if (!Number.isSafeInteger(pid) || pid < 2) {
+    throw new Error(`${label} PID 记录无法核对，需要本机确认。`);
+  }
+  if (pidAlive(pid)) throw new Error(`${label} PID 仍存在但归属无法核对，需要本机确认。`);
+}
+
+export function reconcileOnStart() {
+  try {
+    return reconcileControls(state());
+  } catch (error) {
+    console.error(`启动对账未完成：${error.message}`);
+    return { checked: 0, changed: [], error: error.message };
+  }
 }
 
 function state() {
@@ -67,6 +88,12 @@ function view(row) {
   const status = recordedState(row);
   const integration = row.mode === 'fix' ? integrationResult(state().prepare('SELECT id, state, journal FROM integrations WHERE task_id = ? ORDER BY rowid DESC LIMIT 1')
     .get(row.id)) : null;
+  const control = inspectControl(state(), row.project);
+  const dispatchRow = state().prepare("SELECT state, channel, session_id, updated_at FROM dispatches WHERE task_id = ? ORDER BY created_at DESC LIMIT 1")
+    .get(row.id);
+  const takeover = row.takeover_id
+    ? state().prepare('SELECT * FROM takeovers WHERE id = ?').get(row.takeover_id) : null;
+  const evidence = row.evidence ? JSON.parse(row.evidence) : null;
   return {
     taskId: row.id, runId: row.id, project: row.project, mode: row.mode,
     title: row.title ?? (row.mode === 'fix' ? '候选修复' : 'Codex 只读检查'),
@@ -80,8 +107,20 @@ function view(row) {
     integration, stopRequested: row.stop === 1,
     settingsVersion: row.revision, codexVersion: row.codex_version,
     executionPlan: taskPlan(row),
-    evidence: row.evidence ? JSON.parse(row.evidence) : null,
+    sessionId: evidence?.sessionId ?? row.session_target ?? null,
+    dispatch: dispatchRow ? { state: dispatchRow.state, channel: dispatchRow.channel,
+      sessionId: dispatchRow.session_id, updatedAt: dispatchRow.updated_at ? new Date(dispatchRow.updated_at).toISOString() : null } : null,
+    control: control ? { kind: control.kind, ref: control.ref, version: control.version, state: control.state,
+      owner: control.owner, process: describeProcess(control.process) } : null,
+    takeover: takeover ? takeoverView(takeover) : null,
+    evidence,
   };
+}
+
+function describeProcess(value) {
+  const record = parseProcessRecord(value);
+  if (!record) return null;
+  return { pid: record.pid, start: record.start, owned: isProcess(record), command: record.command };
 }
 
 function start({ project: path, requestId, goal, title, cli, workspace = 'source', parentTaskId = null, mode = 'review' }) {
@@ -112,11 +151,16 @@ function start({ project: path, requestId, goal, title, cli, workspace = 'source
   const previous = find.get(project, requestId);
   if (previous) return reuse(previous);
   let codex;
+  let controlVersion = null;
   const id = randomUUID();
   const workflowId = parent?.workflow_id ?? id;
   const now = Date.now();
   const workflowDeadline = parent?.workflow_deadline ?? now + 60 * 60 * 1000;
   const deadline = Math.min(workflowDeadline, now + 20 * 60 * 1000);
+  const repairRound = parent && mode === 'fix'
+    ? database.prepare("SELECT COUNT(*) AS count FROM tasks WHERE workflow_id = ? AND mode = 'fix'").get(workflowId).count + 1
+    : 0;
+  if (mode === 'fix' && repairRound > 2) throw new Error('该目标已达到两轮自动返修上限，请复核现有成果。');
   database.exec('BEGIN IMMEDIATE');
   try {
     const existing = find.get(project, requestId);
@@ -152,33 +196,44 @@ function start({ project: path, requestId, goal, title, cli, workspace = 'source
           || reviewBinding(project, prior.run_directory, codex.path) !== prior.binding) {
         throw new Error('Codex 设置、配置或绑定的工作树发生变化，续聊受阻。');
       }
-      const { count } = database.prepare("SELECT COUNT(*) AS count FROM tasks WHERE workflow_id = ? AND mode <> 'verify'").get(workflowId);
-      if (deadline <= Date.now() || count >= 8) throw new Error('原目标的时间或 CLI 运行次数预算已用尽。');
+      if (deadline <= Date.now()) throw new Error('原目标的时间预算已用尽。');
     }
-    const running = database.prepare(`SELECT project FROM tasks WHERE state IN (${active})`).all();
-    const integration = database.prepare("SELECT 1 FROM integrations WHERE project = ? AND state IN ('applying', 'needs_recovery')").get(project);
-    if (integration || running.length >= 2 || running.some(row => row.project === project)) {
-      throw new Error('工作树已有活动或未知任务，或已达到两个并发任务的上限。');
+    const stages = database.prepare(`SELECT
+      (SELECT COUNT(*) FROM tasks WHERE state IN (${active}))
+      + (SELECT COUNT(*) FROM integrations WHERE state = 'applying') AS count`).get().count;
+    if (stages >= 2) throw new Error('已达到两个并发任务的上限。');
+    if (parent) {
+      const launches = database.prepare('SELECT COUNT(*) AS count FROM workflow_launches WHERE workflow_id = ?')
+        .get(workflowId).count;
+      if (launches >= 8) throw new Error('原目标的 CLI 启动次数预算已用尽。');
     }
+    const existingDispatch = findDispatchByRequest(database, project, requestId);
+    if (existingDispatch && existingDispatch.task_id !== id) throw new Error('此 requestId 已用于其他通道的派工。');
+    const held = acquireControl(database, { project, kind: 'runner', ref: id, owner }, true);
+    if (!held.claimed) throw new Error(`工作树已有活动占用：${held.current.kind}。`);
+    controlVersion = held.record.version;
     const requiresManaged = mode === 'fix' && (registeredTest(database, project)
       || database.prepare('SELECT 1 FROM tasks WHERE project = ? AND run_directory = ? AND requires_managed = 1 LIMIT 1')
         .get(project, parent.run_directory));
     database.prepare(`INSERT INTO tasks (id, project, request_id, digest, owner, revision, codex_version, deadline, state,
-      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title, execution_plan, requires_managed)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      workspace, parent_id, session_target, binding, run_directory, baseline_head, workflow_id, workflow_deadline, mode, title,
+      execution_plan, requires_managed, control_version, repair_round)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, project, requestId, digest, owner, profile.version, codex.version, deadline, workspace, parentTaskId,
         session, parent?.binding ?? null, parent?.run_directory ?? null, parent?.baseline_head ?? null, workflowId, workflowDeadline, mode,
-        title?.trim() || null, JSON.stringify(snapshot), Number(Boolean(requiresManaged)));
+        title?.trim() || null, JSON.stringify(snapshot), Number(Boolean(requiresManaged)), controlVersion, repairRound);
+    insertDispatch(database, { project, backend: plan.backend, requestId, digest, channel: 'runner', taskId: id, owner,
+      plan: snapshot });
     database.exec('COMMIT');
   } catch (error) {
     database.exec('ROLLBACK');
     throw error;
   }
-  launchWorker(id, codex.path, goal);
+  launchWorker(id, codex.path, goal, controlVersion);
   return view(task(project, id));
 }
 
-function launchWorker(id, codexPath, goal) {
+function launchWorker(id, codexPath, goal, controlVersion = null) {
   const markUnknown = () => {
     try {
       state().prepare(`UPDATE tasks SET state = 'unknown'
@@ -190,14 +245,61 @@ function launchWorker(id, codexPath, goal) {
   try {
     const process = fork(worker, { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], execArgv: [] });
     workers.add(process);
+    try {
+      const runnerProcess = processRecord(process.pid);
+      if (runnerProcess) state().prepare('UPDATE tasks SET runner_pid = ?, runner_process = ? WHERE id = ?')
+        .run(process.pid, JSON.stringify(runnerProcess), id);
+    } catch { /* The worker records itself when it starts. */ }
     process.on('error', markUnknown);
     process.on('close', () => {
       workers.delete(process);
-      markUnknown();
+      reconcileRunnerExit(id);
     });
-    process.send({ id, goal, codexPath }, error => { if (error) markUnknown(); });
+    process.send({ id, goal, codexPath, controlVersion }, error => { if (error) markUnknown(); });
   } catch {
     markUnknown();
+    // fork() did not return a child handle, so there is no live owner to wait
+    // for. Reconcile the failed start immediately instead of leaking the
+    // worktree reservation forever.
+    reconcileRunnerExit(id);
+  }
+}
+
+// A runner exit is a product event, not a reason to replay work. If no CLI
+// process can be proven, the task is safely interrupted and its reservation is
+// released. A reserved spawn without a recorded child stays unknown.
+function reconcileRunnerExit(id) {
+  const database = state();
+  try {
+    const row = database.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
+    if (row && ['preparing', 'running', 'stopping', 'unknown'].includes(row.state) && process.env.AGY_DEBUG) {
+      console.error(`runner-exit ${id} state=${row.state} launch=${row.launch_state} cli=${row.cli_pid} stop=${row.stop} process=${row.cli_process}`);
+    }
+    if (!row || !['preparing', 'running', 'stopping', 'unknown'].includes(row.state)) return;
+    const control = inspectControl(database, row.project);
+    if (control && (control.ref !== id || control.kind === 'manual' || control.kind === 'takeover')) return;
+    const cli = parseProcessRecord(row.cli_process);
+    const cliLive = Boolean(cli && isProcess(cli));
+    const reserved = ['reserved', 'spawned'].includes(row.launch_state);
+    const rawLive = pidAlive(row.cli_pid);
+    if (cliLive || (row.cli_pid && !cli && rawLive) || (reserved && !row.cli_pid)) {
+      database.prepare("UPDATE tasks SET state = 'unknown', evidence = ? WHERE id = ? AND state IN ('preparing','running','stopping','unknown')")
+        .run(JSON.stringify({ ...(row.evidence ? JSON.parse(row.evidence) : {}), runnerExit: true,
+          processOwnership: cliLive ? 'verified' : 'unconfirmed' }), id);
+      if (control) retainControl(database, { project: row.project, ref: id, version: control.version });
+      database.prepare("UPDATE dispatches SET state = 'unknown', updated_at = ? WHERE task_id = ? AND state = 'maybe_sent'")
+        .run(Date.now(), id);
+      return;
+    }
+    const next = row.stop ? 'cancelled' : 'interrupted';
+    database.prepare('UPDATE tasks SET state = ?, launch_state = COALESCE(launch_state, ?), evidence = ? WHERE id = ?')
+      .run(next, 'failed', JSON.stringify({ ...(row.evidence ? JSON.parse(row.evidence) : {}), runnerExit: true,
+        processCleanup: 'group_absent' }), id);
+    if (control) releaseControl(database, { project: row.project, ref: id, version: control.version });
+    database.prepare(`UPDATE dispatches SET state = CASE WHEN state = 'queued' THEN 'failed' ELSE state END, updated_at = ?
+      WHERE task_id = ?`).run(Date.now(), id);
+  } catch (error) {
+    console.error(`无法对账 runner 退出：${error.message}`);
   }
 }
 
@@ -206,12 +308,52 @@ function get({ project, taskId }) {
   return view(task(projectRoot(project), taskId));
 }
 
-function cancel(args) {
+async function cancel(args) {
   const current = get(args);
-  state().prepare(`UPDATE tasks SET stop = 1, state = CASE WHEN state = 'unknown' THEN state ELSE 'stopping' END
+  const database = state();
+  const targets = database.prepare(`SELECT id FROM tasks WHERE id = ? OR (parent_id = ? AND mode = 'verify')`)
+    .all(current.taskId, current.taskId).map(row => row.id);
+  database.prepare(`UPDATE tasks SET stop = 1, state = CASE WHEN state = 'unknown' THEN state ELSE 'stopping' END
     WHERE (id = ? OR (parent_id = ? AND mode = 'verify')) AND state IN (${active})`).run(current.taskId, current.taskId);
-  state().prepare(`UPDATE tasks SET stop = 1 WHERE id = ? AND state = 'awaiting_review' AND mode = 'fix'
+  database.prepare(`UPDATE tasks SET stop = 1 WHERE id = ? AND state = 'awaiting_review' AND mode = 'fix'
     AND NOT EXISTS (SELECT 1 FROM integrations WHERE task_id = ? AND state = 'applied')`).run(current.taskId, current.taskId);
+  cancelTaskDispatches(database, targets);
+  const takeover = database.prepare(`SELECT * FROM takeovers WHERE task_id = ? AND state IN
+    ('stopping', 'stopped', 'resuming', 'manual') ORDER BY created_at DESC LIMIT 1`).get(current.taskId);
+  if (takeover) {
+    let exited = true;
+    if (takeover.terminal_id) {
+      try {
+        const terminal = await import('./terminal.mjs');
+        exited = (await terminal.stopSession(takeover.terminal_id)).exited;
+      } catch {
+        exited = false;
+      }
+    }
+    const takeoverTask = task(current.project, current.taskId);
+    const taskLive = taskProcessLive(takeoverTask);
+    const transitionUnconfirmed = !takeover.terminal_id && ['stopping', 'resuming'].includes(takeover.state);
+    if (!exited || taskLive || transitionUnconfirmed) {
+      database.prepare(`UPDATE takeovers SET state = 'blocked', audit = ?, updated_at = ? WHERE id = ?`)
+        .run(JSON.stringify({ stage: 'cancel', detail: taskLive ? '原任务进程未确认退出。'
+          : transitionUnconfirmed ? '接管转移尚未完成。' : '人工会话未确认退出。' }), Date.now(), takeover.id);
+      const control = inspectControl(database, current.project);
+      if (control && control.ref === current.taskId) {
+        retainControl(database, { project: current.project, ref: current.taskId, version: control.version });
+      }
+      database.prepare("UPDATE tasks SET state = 'unknown', stop = 1 WHERE id = ? AND state IN ('manual_control', 'stopping')")
+        .run(current.taskId);
+      return view(task(current.project, current.taskId));
+    }
+    const control = inspectControl(database, current.project);
+    if (control && control.ref === current.taskId) {
+      releaseControl(database, { project: current.project, ref: current.taskId, version: control.version });
+    }
+    database.prepare("UPDATE takeovers SET state = 'cancelled', audit = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify({ stage: 'cancel', exited: true }), Date.now(), takeover.id);
+    database.prepare("UPDATE tasks SET state = 'cancelled', stop = 1 WHERE id = ? AND state IN ('manual_control', 'stopping')")
+      .run(current.taskId);
+  }
   return view(task(current.project, current.taskId));
 }
 
@@ -219,20 +361,40 @@ function recover({ project: path, taskId }) {
   const project = projectRoot(path);
   const row = task(project, taskId);
   if (recordedState(row) !== 'unknown') return view(row);
-  if (!row.cli_pid || !row.runner_pid) throw new Error('这条旧记录没有完整的进程证据，需要本机确认。');
-  try {
-    process.kill(row.runner_pid, 0);
-    throw new Error('原执行器仍存在，请稍后重新检查。');
-  } catch (error) { if (error.code !== 'ESRCH') throw error; }
-  const cleanup = groupState(row.cli_pid);
-  if (!['group_absent', 'zombies_only'].includes(cleanup)) throw new Error('原进程组仍有活动成员，保留占用。');
+  const database = state();
+  const control = inspectControl(database, project);
+  const runner = parseProcessRecord(row.runner_process);
+  const cli = parseProcessRecord(row.cli_process);
+  if (runner && isProcess(runner)) throw new Error('原执行器仍存在，请稍后重新检查。');
+  if (!runner && row.runner_pid) assertRawProcessGone(row.runner_pid, '原执行器');
+  if (cli && isProcess(cli)) throw new Error('原 CLI 进程仍存在，保留占用。');
+  if (!cli && row.cli_pid) assertRawProcessGone(row.cli_pid, '原 CLI');
+  if (row.launch_state === 'reserved' && !cli) throw new Error('启动已预留但没有进程归属证据，保留占用等待核查。');
+  const cleanup = cli ? processGroupState(cli) : 'no_child';
+  if (!['group_absent', 'zombies_only', 'no_child'].includes(cleanup)) throw new Error('原进程组仍有活动成员，保留占用。');
   const evidence = row.evidence ? JSON.parse(row.evidence) : {};
   const completed = evidence.exitCode === 0 && evidence.nativeTerminal === 'turn.completed' && !evidence.outputIncomplete
     && !evidence.stopReason && sessionIdPattern.test(evidence.sessionId ?? '') && (!row.session_target || row.session_target === evidence.sessionId);
   const next = row.stop ? 'cancelled' : completed ? 'awaiting_review' : 'interrupted';
-  state().prepare(`UPDATE tasks SET state = ?, evidence = ? WHERE id = ? AND state = ? AND runner_pid = ? AND cli_pid = ?`)
-    .run(next, JSON.stringify({ ...evidence, processCleanup: cleanup }), taskId, row.state, row.runner_pid, row.cli_pid);
+  database.prepare('UPDATE tasks SET state = ?, evidence = ?, launch_state = COALESCE(launch_state, ?) WHERE id = ? AND state = ?')
+    .run(next, JSON.stringify({ ...evidence, processCleanup: cleanup, reconciled: true }), 'failed', taskId, row.state);
+  database.prepare("UPDATE dispatches SET state = 'unknown', updated_at = ? WHERE task_id = ? AND state = 'maybe_sent'")
+    .run(Date.now(), taskId);
+  if (control && control.ref === taskId) {
+    if (next === 'interrupted') retainControl(database, { project, ref: taskId, version: control.version });
+    else releaseControl(database, { project, ref: taskId, version: control.version });
+  }
   return view(task(project, taskId));
+}
+
+function inspectSession({ project: path, taskId }) {
+  const current = get({ project: path, taskId });
+  return { ...current, terminal: current.takeover?.terminalId ? sessionView(current.takeover.terminalId) : null };
+}
+
+function reconcileTasks({ project: selected }) {
+  const project = selected === undefined ? null : projectRoot(selected);
+  return reconcileControls(state(), { project });
 }
 
 const project = { type: 'string', description: 'Absolute path to the active Git worktree.' };
@@ -265,11 +427,12 @@ function tool(description, properties, run, required = Object.keys(properties)) 
 
 export const taskTools = {
   ...integrationTools(state, { owner, launchWorker, view }),
+  ...takeoverTools,
   get_settings: tool('Read global or active-worktree execution preferences, authorization and current readiness.', { project }, getSettings, []),
   set_session_pin: tool('Set or clear a temporary execution preference when the host provides verified conversation identity.', {
     project, cli: backendInput, expiresAt: { type: 'number', description: 'Unix epoch milliseconds. Omit cli to clear.' },
   }, args => setSessionPin(undefined, projectRoot(args.project), args.cli, args.expiresAt), ['project']),
-  start_task: tool('Run a legacy isolated read-only review when explicitly requested. For normal delegation use open_terminal.', {
+  start_task: tool('Delegate an engineering task to the managed Codex runner. This is the default path for normal work: no manual paste or Enter. Use workspace candidate for isolated modification and resume_task for continuation.', {
     project, title, requestId: { type: 'string' }, goal: { type: 'string' }, cli: backendInput,
     workspace: { type: 'string', enum: ['source', 'candidate'], description: 'Review the current worktree or a new isolated copy. Defaults to source.' },
   }, start, ['project', 'requestId', 'goal']),
@@ -287,6 +450,9 @@ export const taskTools = {
     return recordSemanticReview(state(), row, args);
   }, ['project', 'taskId', 'diffVersion', 'verificationVersion', 'conclusion', 'issues']),
   get_task: tool('Read task status and bounded evidence.', { project, taskId }, get),
+  inspect_session: tool('Read the task, native session, dispatch and control owner, including a live manual terminal binding.', {
+    project, taskId,
+  }, inspectSession),
   get_result: tool('Read execution evidence and, for an isolated candidate, the real B→W diff. '
     + 'The diff and the change list page independently: use cursor/nextCursor for the diff and changesCursor/changesNextCursor for the list, '
     + 'always with the same version, which is rejected once the candidate or its rendering changes. '
@@ -317,4 +483,8 @@ export const taskTools = {
   list_projects: { ...tool('Show configured worktrees in the local task panel.', {}, dashboard), _meta: { ui: { visibility: ['app'] } } },
   cancel_task: tool('Record a stop request for an active task.', { project, taskId }, cancel),
   recover_task: tool('Recheck the recorded, exited runner and release a task only if its CLI group has no active processes.', { project, taskId }, recover),
+  reconcile_tasks: tool('Reconcile stale control records, launches and dispatches after a control-layer or runner restart. '
+    + 'It never replays a write and never fabricates native confirmation.', {
+    project: { type: 'string', description: 'Optional absolute worktree. Omit to reconcile all projects.' },
+  }, reconcileTasks, []),
 };

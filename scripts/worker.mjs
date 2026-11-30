@@ -3,7 +3,10 @@ import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { prepareCandidate } from './candidate.mjs';
 import { candidateSandboxArgs, candidateWriteVerified, reviewArgs, reviewBinding, sessionIdPattern } from './codex-review.mjs';
 import { checkManagedCandidate, recordManagedResult } from './integration.mjs';
-import { groupState, recordEvent } from './progress.mjs';
+import { assertControl, ownsControl, releaseControl, retainControl, transferControl } from './control.mjs';
+import { claimSend, insertDispatch, markConfirmed } from './dispatch.mjs';
+import { recordEvent } from './progress.mjs';
+import { parseProcessRecord, processGroupState, processRecord } from './process-ownership.mjs';
 import { gitOutput, openState } from './state.mjs';
 import { testArgv } from './validation.mjs';
 
@@ -21,10 +24,12 @@ function compactSummary(text) {
     .slice(0, 4096);
 }
 
-async function run({ id, goal, codexPath }) {
+async function run({ id, goal, codexPath, controlVersion = null }) {
   const db = openState();
   const get = db.prepare(`SELECT id, parent_id, project, workspace, state, stop, deadline, run_directory, baseline_head,
-    binding, session_target, mode, verification_spec FROM tasks WHERE id = ?`);
+    binding, session_target, mode, verification_spec, control_version, launch_state, takeover_id, workflow_id,
+    request_id, digest, execution_plan, cli_pid, cli_process
+    FROM tasks WHERE id = ?`);
   const set = db.prepare(`UPDATE tasks SET state = CASE WHEN stop = 1 AND ? <> 'unknown' THEN 'cancelled' ELSE ? END,
     evidence = ? WHERE id = ?
     AND state IN ('preparing', 'running', 'stopping')`);
@@ -33,6 +38,15 @@ async function run({ id, goal, codexPath }) {
   try {
     const initial = get.get(id);
     if (!initial || terminal.includes(initial.state)) return;
+    controlVersion ??= initial.control_version;
+    try {
+      if (!controlVersion) throw new Error('缺少控制版本。');
+      assertControl(db, { project: initial.project, ref: id, version: controlVersion });
+    } catch (error) {
+      db.prepare("UPDATE tasks SET state = 'unknown', evidence = ? WHERE id = ? AND state IN ('preparing','running','stopping')")
+        .run(JSON.stringify({ stage: 'ownership', detail: compactSummary(error.message) }), id);
+      return;
+    }
     const spec = initial.mode === 'verify' ? JSON.parse(initial.verification_spec) : null;
     heartbeat.run(process.pid, Date.now(), id);
     let directory = initial.run_directory ?? initial.project;
@@ -64,6 +78,7 @@ async function run({ id, goal, codexPath }) {
     }
     await setImmediate();
     let child;
+    let launch = null;
     db.exec('BEGIN IMMEDIATE');
     try {
       const task = get.get(id);
@@ -73,6 +88,7 @@ async function run({ id, goal, codexPath }) {
         } else {
           let binding;
           try {
+            assertControl(db, { project: task.project, ref: id, version: controlVersion });
             binding = reviewBinding(task.project, directory, codexPath);
             if (spec) checkManagedCandidate(db, task, spec, codexPath);
             if (task.session_target && task.workspace === 'candidate'
@@ -86,22 +102,66 @@ async function run({ id, goal, codexPath }) {
           if (binding && (task.session_target || spec) && binding !== task.binding) {
             save('blocked', { stage: 'bind_codex', detail: '续聊绑定在启动前发生变化。' });
           } else if (binding) {
-            db.prepare('UPDATE tasks SET run_directory = ?, baseline_head = ?, binding = ? WHERE id = ?')
-              .run(directory, head, binding, id);
-            const args = spec ? candidateSandboxArgs(directory, testArgv(directory, spec.command), true)
-              : reviewArgs(directory, task.session_target, task.mode);
-            child = spawn(codexPath, args,
-              { cwd: directory, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+            const otherRuns = db.prepare(`SELECT COUNT(*) AS count FROM tasks
+              WHERE id <> ? AND state IN ('preparing', 'running', 'stopping', 'unknown')`).get(id).count;
+            const applying = db.prepare("SELECT COUNT(*) AS count FROM integrations WHERE state = 'applying'").get().count;
+            if (otherRuns + applying >= 2) {
+              save('blocked', { stage: 'concurrency', detail: '已达到两个并发运行的上限。' });
+            } else if (task.mode !== 'verify') {
+              const reserved = db.prepare('SELECT 1 FROM workflow_launches WHERE task_id = ?').get(id);
+              if (!reserved) {
+                const launches = db.prepare('SELECT COUNT(*) AS count FROM workflow_launches WHERE workflow_id = ?')
+                  .get(task.workflow_id ?? id).count;
+                if (launches >= 8) {
+                  save('blocked', { stage: 'workflow_launch_budget', detail: '该目标的 CLI 启动次数已达上限。' });
+                } else {
+                  db.prepare('INSERT INTO workflow_launches (task_id, workflow_id, at) VALUES (?, ?, ?)')
+                    .run(id, task.workflow_id ?? id, Date.now());
+                }
+              }
+            }
+            if (!terminal.includes(get.get(id).state)) {
+              db.prepare('UPDATE tasks SET run_directory = ?, baseline_head = ?, binding = ? WHERE id = ?')
+                .run(directory, head, binding, id);
+              const args = spec ? candidateSandboxArgs(directory, testArgv(directory, spec.command), true)
+                : reviewArgs(directory, task.session_target, task.mode);
+              let pendingDispatch = db.prepare("SELECT id FROM dispatches WHERE task_id = ? AND channel = 'runner'").get(id);
+              if (!pendingDispatch) {
+                insertDispatch(db, { project: task.project, backend: 'codex', requestId: task.request_id,
+                  digest: task.digest, channel: 'runner',
+                  taskId: id, owner: 'worker', plan: task.execution_plan ? JSON.parse(task.execution_plan) : null });
+                pendingDispatch = db.prepare("SELECT id FROM dispatches WHERE task_id = ? AND channel = 'runner'").get(id);
+              }
+              if (!pendingDispatch || !claimSend(db, pendingDispatch.id, { by: process.pid })) {
+                save('blocked', { stage: 'dispatch', detail: '派工发送资格已被其他调用领取。' });
+              } else {
+                db.prepare("UPDATE tasks SET launch_state = 'reserved' WHERE id = ?").run(id);
+                launch = args;
+              }
+            }
           }
         }
       }
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
-      child?.kill('SIGTERM');
       throw error;
     }
-    if (!child) return;
+    // The maybe_sent transition is committed before the process starts.
+    if (!launch) {
+      db.prepare(`UPDATE dispatches SET state = CASE WHEN state = 'queued' THEN 'failed' ELSE state END, updated_at = ?
+        WHERE task_id = ?`).run(Date.now(), id);
+      return;
+    }
+    try {
+      child = spawn(codexPath, launch, { cwd: directory, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (error) {
+      db.prepare("UPDATE tasks SET state = 'blocked', launch_state = 'failed', evidence = ? WHERE id = ?")
+        .run(JSON.stringify({ stage: 'spawn', detail: compactSummary(error.message) }), id);
+      db.prepare("UPDATE dispatches SET state = 'failed', updated_at = ? WHERE task_id = ? AND state = 'maybe_sent'")
+        .run(Date.now(), id);
+      return;
+    }
     const evidence = {
       sessionId: null, nativeTerminal: null, executorSummary: null, stdoutBytes: 0, stderrBytes: 0,
       resumedSessionId: initial.session_target,
@@ -153,6 +213,15 @@ async function run({ id, goal, codexPath }) {
         const data = JSON.parse(line.toString('utf8'));
         if (data.type === 'thread.started' && typeof data.thread_id === 'string' && sessionIdPattern.test(data.thread_id)) {
           evidence.sessionId = data.thread_id;
+          db.prepare('UPDATE tasks SET evidence = ? WHERE id = ?').run(JSON.stringify(evidence), id);
+          try {
+            const row = db.prepare("SELECT id FROM dispatches WHERE task_id = ? AND channel = 'runner'").get(id);
+            if (row && (!initial.session_target || initial.session_target === data.thread_id)) {
+              markConfirmed(db, row.id, data.thread_id, { expectedSession: initial.session_target });
+            }
+          } catch {
+            recordEvent(db, id, 'dispatch_confirm_failed');
+          }
           recordEvent(db, id, 'codex_connected');
           if (initial.session_target && data.thread_id !== initial.session_target) stop('session_mismatch');
         }
@@ -172,7 +241,7 @@ async function run({ id, goal, codexPath }) {
 
     function consume(chunk, field) {
       evidence[field] += chunk.length;
-      if (spec && logs[field].length < logLimit) logs[field] = Buffer.concat([logs[field], chunk.subarray(0, logLimit - logs[field].length)]);
+      if (logs[field].length < logLimit) logs[field] = Buffer.concat([logs[field], chunk.subarray(0, logLimit - logs[field].length)]);
       if (evidence.stdoutBytes + evidence.stderrBytes > outputLimit) {
         evidence.outputIncomplete = true;
         stop('output_limit');
@@ -205,6 +274,7 @@ async function run({ id, goal, codexPath }) {
           heartbeat.run(process.pid, lastHeartbeat, id);
         }
         if (!current || current.state === 'unknown') stop('ownership_unknown');
+        else if (!ownsControl(db, { project: current.project, ref: id, version: controlVersion })) stop('ownership_lost');
         else if (current.stop || disconnected) stop('cancelled');
         else if (Date.now() >= current.deadline) stop('timed_out');
       } catch {
@@ -219,8 +289,10 @@ async function run({ id, goal, codexPath }) {
     child.on('error', () => { evidence.outputIncomplete = true; });
     child.on('spawn', () => {
       try {
-        const accepted = db.prepare("UPDATE tasks SET state = 'running', cli_pid = ? WHERE id = ? AND state = 'preparing' AND stop = 0")
-          .run(child.pid, id);
+        const cliProcess = processRecord(child.pid);
+        const accepted = db.prepare(`UPDATE tasks SET state = 'running', cli_pid = ?, cli_process = ?, launch_state = 'spawned'
+          WHERE id = ? AND state = 'preparing' AND stop = 0`)
+          .run(child.pid, cliProcess ? JSON.stringify(cliProcess) : null, id);
         if (!accepted.changes || !process.connected) {
           child.stdin.destroy();
           stop('cancelled');
@@ -264,12 +336,13 @@ async function run({ id, goal, codexPath }) {
     evidence.exitCode = code;
     evidence.signal = signal;
     if (child.pid) {
-      evidence.processCleanup = groupState(child.pid);
+      const record = processRecord(child.pid) ?? parseProcessRecord(get.get(id).cli_process);
+      evidence.processCleanup = record ? processGroupState(record) : 'unconfirmed';
       if (evidence.processCleanup === 'unconfirmed') recordEvent(db, id, 'checking_cleanup');
       for (let i = 0; i < 8 && evidence.processCleanup === 'unconfirmed'; i++) {
         await delay(400);
         heartbeat.run(process.pid, Date.now(), id);
-        evidence.processCleanup = groupState(child.pid);
+        evidence.processCleanup = record ? processGroupState(record) : 'unconfirmed';
       }
     } else {
       evidence.processCleanup = 'no_child';
@@ -278,12 +351,50 @@ async function run({ id, goal, codexPath }) {
     const completed = code === 0 && !evidence.outputIncomplete
       && (spec || (evidence.sessionId && evidence.nativeTerminal === 'turn.completed'));
     evidence.stopReason = stopReason ?? null;
-    const final = !['group_absent', 'zombies_only', 'no_child'].includes(evidence.processCleanup) || stopReason === 'ownership_unknown' ? 'unknown'
+    // Keep a redacted excerpt of the raw stream when a review or fix run does not finish normally.
+    if (!spec && evidence.nativeTerminal !== 'turn.completed') {
+      const out = logs.stdoutBytes.toString('utf8');
+      const err = logs.stderrBytes.toString('utf8');
+      if (out.trim()) evidence.stdoutExcerpt = compactSummary(out.slice(-4096));
+      if (err.trim()) evidence.stderrExcerpt = compactSummary(err.slice(-2048));
+    }
+    const final = !['group_absent', 'zombies_only', 'no_child'].includes(evidence.processCleanup)
+      || ['ownership_unknown', 'ownership_lost'].includes(stopReason) ? 'unknown'
       : latest?.stop || stopReason === 'cancelled' ? 'cancelled'
       : stopReason === 'timed_out' || Date.now() >= latest?.deadline ? 'timed_out'
       : completed && !stopReason ? (spec ? 'verified' : 'awaiting_review') : 'blocked';
+    if (final === 'unknown' && process.env.AGY_DEBUG) {
+      console.error(`worker-unknown cleanup=${evidence.processCleanup} stop=${stopReason} completed=${completed} code=${code} ` +
+        `cli=${get.get(id).cli_pid} process=${get.get(id).cli_process}`);
+    }
     save(spec ? recordManagedResult(db, initial, spec, codexPath, final, evidence) : final, evidence);
   } finally {
+    try {
+      const row = db.prepare('SELECT project, state, evidence, cli_pid, takeover_id, control_version FROM tasks WHERE id = ?').get(id);
+      if (row && controlVersion) {
+        const evidence = row.evidence ? JSON.parse(row.evidence) : null;
+        const cleaned = !row.cli_pid || ['group_absent', 'zombies_only', 'no_child'].includes(evidence?.processCleanup);
+        if (row.takeover_id && cleaned) {
+          const takeover = db.prepare("SELECT state FROM takeovers WHERE id = ?").get(row.takeover_id);
+          if (takeover && ['stopping', 'stopped'].includes(takeover.state)) {
+            const transferred = transferControl(db, { project: row.project, ref: id, version: controlVersion,
+              kind: 'manual', owner: `takeover:${row.takeover_id}` });
+            if (transferred) {
+              db.prepare("UPDATE takeovers SET state = 'stopped', updated_at = ? WHERE id = ? AND state = 'stopping'")
+                .run(Date.now(), row.takeover_id);
+              db.prepare("UPDATE tasks SET state = 'manual_control' WHERE id = ?").run(id);
+            } else {
+              retainControl(db, { project: row.project, ref: id, version: controlVersion });
+            }
+          } else {
+            retainControl(db, { project: row.project, ref: id, version: controlVersion });
+          }
+        } else if (row.state === 'unknown' || !cleaned) retainControl(db, { project: row.project, ref: id, version: controlVersion });
+        else releaseControl(db, { project: row.project, ref: id, version: controlVersion });
+      }
+    } catch {
+      console.error('无法释放任务控制权。');
+    }
     db.close();
   }
 }
@@ -291,8 +402,8 @@ async function run({ id, goal, codexPath }) {
 process.once('message', async request => {
   try {
     await run(request);
-  } catch {
-    console.error('Runner 发生错误，需核查任务归属。');
+  } catch (error) {
+    console.error(`Runner 发生错误，需核查任务归属：${error.message}`);
     process.exitCode = 1;
   } finally {
     if (process.connected) process.disconnect();
